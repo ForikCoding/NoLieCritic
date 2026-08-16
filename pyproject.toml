@@ -1,0 +1,22 @@
+[project]
+name = "noliecritic"
+version = "0.1.0"
+description = "真食评 - 基于真实评论生成小红书探店笔记"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "sqlalchemy>=2.0",
+    "pymysql>=1.1",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "openai>=1.30",
+    "cachetools>=5.3",
+]
+
+[project.optional-dependencies]
+# 仅抓包时需要（mitmproxy 不属于后端核心依赖）
+scraper = ["mitmproxy>=10.0"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]

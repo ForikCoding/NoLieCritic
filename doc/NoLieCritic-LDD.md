@@ -1,0 +1,702 @@
+# 「真食评」详细设计文档（Detailed Design）
+
+| 项 | 内容 |
+| --- | --- |
+| 文档名称 | 「真食评」详细设计文档 |
+| 文档状态 | 初稿 |
+| 编写日期 | 2026-08-15 |
+| 关联文档 | `doc/NoLieCritic-PRD.md`（需求）、`doc/NoLieCritic-HLD.md`（概要设计） |
+| 数据库脚本 | `scripts/schema.sql` |
+
+---
+
+## 1. 引言
+
+### 1.1 编写目的
+
+本文档在概要设计（HLD）基础上，将每个模块的实现细化到**类/函数签名、处理逻辑、数据结构、关键算法、LLM 提示词、接口契约与流程时序**级别，作为编码实现与单元测试的直接依据。
+
+### 1.2 范围
+
+覆盖「真食评」MVP 的全部模块：数据接入、虚假评论识别、真实性评分、语义分析、摘要/共识、可信度标识、笔记生成、任务编排、Web 应用，以及数据库、接口、流程、异常、配置与测试。
+
+### 1.3 术语
+
+| 术语 | 说明 |
+| --- | --- |
+| 真实性评分 | 0–100 分，6 维加权求和 |
+| 可信度标识 | 单条评论 🟢高/🟡中/🔴低 三档分级 |
+| 提及率 | 某关键词/维度在真实评论中的占比 |
+| 共识 | 好评共识 / 负面共识 / 争议点 |
+| LLM | Claude（Anthropic API），负责语义分析与文案生成 |
+
+### 1.4 参考
+
+- `NoLieCritic-PRD.md` 第 2 章（功能）、第 3 章（技术方案）
+- `NoLieCritic-HLD.md` 第 3 章（模块）、第 4 章（数据）、第 5 章（接口）、第 6 章（流程）
+- `scripts/schema.sql`（建表脚本）
+
+---
+
+## 2. 总体设计回顾
+
+### 2.1 架构分层（自上而下按数据流）
+
+```
+桌面微信小程序 → 数据接入层 → 数据存储层(MySQL) → 分析引擎层/内容生成层 → 应用服务层 → 展示层
+```
+
+### 2.2 模块与目录映射
+
+| 模块 | 目录 / 文件 | 层 |
+| --- | --- | --- |
+| 数据接入模块 | `app/ingestion/store.py`、`app/tools/dianping_review_scraper.py` | 数据接入层 |
+| 虚假评论识别模块 | `app/engine/fake_detection.py` | 分析引擎层 |
+| 真实性评分模块 | `app/engine/scoring.py` | 分析引擎层 |
+| 语义分析模块 | `app/engine/sentiment.py` | 分析引擎层 |
+| 摘要/共识模块 | `app/engine/summary.py` | 分析引擎层 |
+| 可信度标识模块 | `app/engine/credibility.py` | 分析引擎层 |
+| 笔记生成模块 | `app/generator/note.py`、`app/generator/title.py` | 内容生成层 |
+| 任务编排模块 | `app/services/`、`app/tasks/` | 应用服务层 |
+| Web 应用模块 | `app/api/`、`web/` | 展示层 |
+
+### 2.3 技术栈
+
+Python 3.11+ / FastAPI / SQLAlchemy / MySQL 9.1.0 / Claude（Anthropic API）/ mitmproxy / 进程内缓存（cachetools）/ Docker Compose。
+
+---
+
+## 3. 模块详细设计
+
+### 3.1 数据接入模块（Ingestion）
+
+#### 3.1.1 职责
+
+拦截桌面微信小程序（大众点评/美团）的评论接口响应，解析评论与商家上下文，去重后直接写入 MySQL。不直接请求平台接口，数据不经 Web 层。
+
+#### 3.1.2 类与函数
+
+```python
+# app/ingestion/store.py
+class ReviewStore:
+    """抓包数据的 MySQL 直写器。"""
+    def upsert_merchant(self, ctx: ShopContext) -> int:
+        """商家信息 upsert，返回 merchant_id。"""
+
+    def insert_reviews(self, merchant_id: int, items: list[RawReview]) -> int:
+        """批量写入评论；按 (merchant_id, external_id) 去重；返回新增条数。"""
+
+# app/tools/dianping_review_scraper.py（现有代码，改造点）
+class DianpingReviewAddon:
+    def response(self, flow):
+        # 1. host/path 匹配（沿用现有启发式）
+        # 2. json.loads(text)
+        # 3. extract_shop_context(url, data) -> ShopContext
+        # 4. iter_reviews(data) -> 逐条 extract_review()
+        # 5. 调 ReviewStore.insert_reviews(...) 直连 MySQL（MVP 改造点，替换 JSONL 输出）
+```
+
+#### 3.1.3 处理逻辑
+
+```
+response 事件
+  ├─ host/path 不匹配 → 跳过
+  ├─ 响应非 JSON → 跳过
+  ├─ extract_shop_context：优先从 URL 查询串取 shop_id/shop_name，其次从响应体顶层取
+  ├─ iter_reviews：递归扫描，命中「正文 + 用户/评分/时间之一」即视为一条评论
+  ├─ extract_review：规整为 {external_id, username, rating, content, images, posted_at, raw}
+  └─ ReviewStore：
+       merchant_id = upsert_merchant(shop)
+       insert_reviews(merchant_id, items)  # INSERT ... ON DUPLICATE KEY UPDATE
+```
+
+#### 3.1.4 去重与幂等
+
+- 唯一索引 `uk_reviews_merchant_external (merchant_id, external_id)`。
+- 写入使用 `INSERT ... ON DUPLICATE KEY UPDATE content=VALUES(content), ...`，重复抓取覆盖而非报错。
+- `external_id` 为空时跳过入库（无法去重的脏数据不落库），并记录 debug 日志。
+
+#### 3.1.5 数据结构
+
+```python
+@dataclass
+class ShopContext:
+    shop_id: str | None
+    shop_name: str | None
+    business_area: str | None
+    address: str | None
+    avg_price: float | None
+    wait_time: str | None
+    cuisine: str | None
+
+@dataclass
+class RawReview:
+    external_id: str | None
+    username: str | None      # 脱敏昵称
+    rating: float | None
+    content: str | None
+    images: list | None
+    posted_at: str | None
+    raw: dict
+```
+
+---
+
+### 3.2 虚假评论识别模块（fake_detection）
+
+#### 3.2.1 职责
+
+对单条评论提取「文本 + 行为」双维特征，输出疑似标记 `is_suspected` 与特征明细 `features`，供评分与可信度模块复用。
+
+#### 3.2.2 特征定义（`reviews.features` JSON）
+
+```json
+{
+  "text_similarity": 0.83,        // 与同店其他评论的最高/平均相似度（0-1）
+  "template_match": true,          // 是否命中模板句式（"这家店真的绝了"等高频套话）
+  "content_length": 12,            // 正文字符数
+  "has_image": false,              // 是否含图
+  "specific_terms": 0,             // 具体实体词命中数（菜名/价格/时长/位置）
+  "rating_deviation": 1.6,         // 与店铺均值评分差
+  "time_cluster": 0.71,            // 与最近一条评论的时间间隔集中度
+  "account_fresh": true,           // 账号是否新/低活跃
+  "positive_only": true            // 是否仅发好评
+}
+```
+
+#### 3.2.3 规则层判定
+
+```python
+def detect_fake(reviews: list[Review]) -> list[FakeVerdict]:
+    for r in reviews:
+        feats = build_features(r, reviews)
+        score = 0.0
+        score += 0.30 if feats.text_similarity > 0.85 else 0
+        score += 0.20 if feats.template_match else 0
+        score += 0.15 if feats.content_length < 5 else 0
+        score += 0.15 if not feats.has_image and feats.positive_only else 0
+        score += 0.20 if feats.time_cluster > 0.8 else 0
+        r.is_suspected = score >= 0.5
+        r.features = feats
+```
+
+#### 3.2.4 模型层（V1 后迭代）
+
+- 先用规则层产出标注数据，训练轻量分类器（逻辑回归 / 梯度提升），输入 `features` 向量，输出 `fake_prob`。
+- 规则与模型分数可加权融合，阈值可配置。
+
+---
+
+### 3.3 真实性评分模块（scoring）
+
+#### 3.3.1 评分公式
+
+```
+总分 = Σ(维度得分_i × 权重_i)，维度得分 ∈ [0, 100]，越高越「正常/可信」
+```
+
+| 维度 | 权重 | 计算方法（概要） |
+| --- | --- | --- |
+| 评论者行为异常度 | 25% | 由虚假识别模块的异常比例/相似度反推 |
+| 评论内容质量 | 25% | 真实评论的内容具体度均值 |
+| 时间分布合理性 | 15% | 好评时间爆发度（越低越正常） |
+| 差评与好评比例 | 15% | 差评率与经验区间的偏离度 |
+| 用户复购关联 | 10% | 带消费凭证/复购信号评论占比 |
+| 收录时长 | 10% | `listing_months` 归一化 |
+
+#### 3.3.2 算法伪代码
+
+```python
+def score_merchant(merchant, reviews) -> AuthenticityScore:
+    real = [r for r in reviews if not r.is_suspected]     # 剔除疑似虚假
+    pos  = [r for r in real if (r.rating or 0) >= 4]
+
+    behavior = 100 - clamp(avg_similarity(reviews) * 60 + time_burst(reviews) * 40)
+    quality  = avg(r.features["specific_terms"] * 20
+                   + (1 if r.features["has_image"] else 0) * 20
+                   + min(r.features["content_length"] / 100, 1) * 60 for r in real)
+    time_dist = 100 - time_burst(pos) * 100
+    neg_rate = len([r for r in real if (r.rating or 5) < 3]) / max(len(real), 1)
+    ratio = 100 - clamp(abs(neg_rate - 0.15) / 0.3) * 100  # 经验差评率 ~15%
+    repurchase = min(len([r for r in real if r.features.get("has_proof")]) / max(len(real), 1), 1) * 100
+    listing = min(merchant.listing_months / 36, 1) * 100
+
+    dims = {behavior, quality, time_dist, ratio, repurchase, listing}
+    total = 0.25*behavior + 0.25*quality + 0.15*time_dist + 0.15*ratio + 0.10*repurchase + 0.10*listing
+    conclusion = "可信度高" if total >= 80 else ("基本可信" if total >= 60 else "谨慎推荐")
+```
+
+#### 3.3.3 输出
+
+写入 `authenticity_scores`：`total_score`、6 个 `dim_*`、`weights`、`analyzed_count`、`filtered_count`、`conclusion`。
+
+---
+
+### 3.4 语义分析模块（sentiment）
+
+#### 3.4.1 职责
+
+对真实评论做口味/环境/服务/性价比四维情感标注与关键词抽取，统计提及率。调用 Claude 结构化输出。
+
+#### 3.4.2 输入输出
+
+- 输入：真实评论列表（脱敏后文本，剔除 🔴 低可信）。
+- 输出：`dimensions`（四维 + 提及率 + 关键词）、`keywords`（分维度高频词 + 提及率）。
+
+#### 3.4.3 LLM 提示词模板（维度抽取）
+
+```
+你是一名餐饮评论分析专家。以下是一家餐厅的真实评论（已剔除疑似刷评）。
+请从口味、环境、服务、性价比四个维度分析，并返回 JSON（不要输出 JSON 以外的内容）。
+
+要求：
+1. 每个维度给出：mention_rate（提及率，0-1 小数，保留两位）、sentiment（positive/negative/mixed）、keywords（前 3 个关键词）。
+2. mention_rate 必须是「提及该维度的评论数 / 评论总数」，不得估算。
+3. 只基于给定评论，不得编造评论中不存在的细节。
+
+评论（共 {N} 条）：
+{reviews_text}
+
+输出 JSON 结构：
+{
+  "dimensions": {
+    "taste": {"mention_rate": 0.0, "sentiment": "", "keywords": []},
+    "environment": {...},
+    "service": {...},
+    "value": {...}
+  },
+  "keywords": {"taste": [], "environment": [], "service": [], "dish": []}
+}
+```
+
+---
+
+### 3.5 摘要/共识模块（summary）
+
+#### 3.5.1 职责
+
+基于语义分析结果与真实评论，提炼「好评共识 / 负面共识 / 争议点」，每条共识必须带提及率。
+
+#### 3.5.2 输出结构（写入 `analysis_reports`）
+
+```json
+{
+  "positive_consensus": [
+    {"text": "红烧肉软糯入味", "mention_rate": 0.78, "dimension": "taste"}
+  ],
+  "negative_consensus": [
+    {"text": "等位时间长", "mention_rate": 0.52, "dimension": "service"}
+  ],
+  "controversy": [
+    {"text": "价格偏高", "positive_view": "值", "negative_view": "贵", "mention_rate": 0.31}
+  ],
+  "top_dishes": [
+    {"name": "红烧肉", "mention_rate": 0.78, "praise": "软糯入味、肥而不腻"}
+  ]
+}
+```
+
+#### 3.5.3 规则
+
+- 提及率 ≥ 30% 且同向情感一致 → 共识；好差评分歧 → 争议点。
+- 每条共识/争议点均需 `mention_rate`，作为笔记数据可追溯的依据。
+
+---
+
+### 3.6 可信度标识模块（credibility）
+
+#### 3.6.1 分级规则
+
+| 等级 | 存储值 | 判定 |
+| --- | --- | --- |
+| 🟢 高可信 | HIGH | 有消费凭证 + 内容具体 + 含图 + 账号正常 |
+| 🟡 中可信 | MEDIUM | 内容较具体，但缺消费凭证或账号较新 |
+| 🔴 低可信 | LOW | 模板化 / 账号异常 / 疑似刷评 |
+
+#### 3.6.2 判定逻辑
+
+```python
+def label(r) -> str:
+    f = r.features
+    if r.is_suspected or f.template_match or f.text_similarity > 0.85:
+        return "LOW"
+    if f.has_proof and f.has_image and f.specific_terms >= 2 and not f.account_fresh:
+        return "HIGH"
+    return "MEDIUM"
+```
+
+- 结果回写 `reviews.credibility_level`，笔记生成时优先引用 HIGH、参考 MEDIUM、剔除 LOW。
+
+---
+
+### 3.7 笔记生成模块（generator）
+
+#### 3.7.1 职责
+
+将分析报告转化为小红书笔记（标题、正文、4 页分页、话题标签、发布建议）。**硬约束：所有数字直接引用报告，禁止编造。**
+
+#### 3.7.2 输出结构（写入 `notes`）
+
+| 字段 | 内容 |
+| --- | --- |
+| note_type | 种草/避雷/中立/对比 |
+| style / length | 风格 / 篇幅 |
+| title | 主标题 |
+| titles_alt | 备选标题数组 |
+| cover_suggestion | 封面照片/构图/封面文字建议 |
+| pages | 4 页图片文案（封面/热力图/环境照片/高分菜品） |
+| body | 正文文案（含互动引导） |
+| hashtags | 话题标签数组（含菜系标签） |
+| publish_suggestion | 建议发布时间等 |
+
+#### 3.7.3 分页结构
+
+| 页 | 内容 | 笔记类型差异 |
+| --- | --- | --- |
+| 第 1 页 | 标题 + 一句话结论 + 真食评数据卡（评分/样本量/剔除数/评分拆解） | 语气随类型调整 |
+| 第 2 页 | 评论关键字热力图（维度 + 提及率） | 对比笔记为两店对比 |
+| 第 3 页 | 店铺环境照片 + 基础信息（店名/商圈/地址/人均/等位） | 通用 |
+| 第 4 页 | 高分菜品榜单 | 仅种草笔记 |
+
+#### 3.7.4 LLM 提示词模板（笔记生成）
+
+```
+你是一名小红书爆款笔记写手。根据下面的真食评分析报告，生成一篇{note_type}笔记。
+
+【数据引用硬约束（必须遵守）】
+1. 所有数字（真实性评分、样本量、剔除疑似评论数、各维度提及率、共识提及率）
+   必须与分析报告完全一致，禁止改写、夸大或编造。
+2. 禁止编造报告中不存在的评论原文、菜品、价格、地址。
+3. 每个数据点附带统计口径（如「847 条评论中提及率 78%」）。
+
+【风格】{style}　【篇幅】{length}
+
+【分析报告】
+{report_json}
+
+输出 JSON：
+{
+  "title": "",
+  "titles_alt": [],
+  "cover_suggestion": {},
+  "pages": [{"page":1,"type":"cover","content":{}}, ...],
+  "body": "",
+  "hashtags": [],
+  "publish_suggestion": {}
+}
+```
+
+---
+
+### 3.8 任务编排模块（services / tasks）
+
+#### 3.8.1 状态机
+
+```
+PENDING → ANALYZING → GENERATING → SUCCESS
+   └─────────────→ FAILED（任一阶段异常）
+```
+
+#### 3.8.2 无 Redis 的任务队列实现要点
+
+- `analysis_tasks` 表即队列；worker 进程轮询 `status='PENDING'`。
+- 取任务用 `SELECT ... WHERE status='PENDING' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`，防止多 worker 并发重复消费。
+- 阶段推进幂等：分析完成写 `analysis_reports` 后再更新状态，任务重试时先查已存在的报告/评分，避免重复生成。
+- 进度字段 `progress` 0→100，前端轮询或 SSE 读取。
+
+#### 3.8.3 编排伪代码
+
+```python
+def run_task(task_id):
+    task = claim_task(task_id)                       # FOR UPDATE SKIP LOCKED
+    merchant_id = task.merchant_id
+    reviews = load_reviews(merchant_id)
+
+    set_status(task, "ANALYZING", progress=10)
+    detect_fake(reviews)                             # 3.2
+    score = score_merchant(merchant, reviews)        # 3.3
+    sentiment = analyze_sentiment(reviews)           # 3.4
+    report = build_report(merchant, score, sentiment)  # 3.5
+    save(report)
+
+    set_status(task, "GENERATING", progress=70)
+    note = generate_note(report, default_opts)       # 3.7
+    save(note)
+
+    set_status(task, "SUCCESS", progress=100)
+```
+
+---
+
+### 3.9 Web 应用模块（api / web）
+
+- 单页工具：商家列表 → 选择商家触发分析 → 查看报告 → 生成笔记 → 复制。
+- 前端调用第 5 章 API；任务进度轮询 `GET /tasks/{id}`（间隔 2s，或 SSE）。
+
+---
+
+## 4. 数据库详细设计
+
+建表 DDL 见 `scripts/schema.sql`。本节补充 JSON 字段结构定义。
+
+### 4.1 表与字段（摘要）
+
+| 表 | 关键字段 | 主键/唯一/索引 |
+| --- | --- | --- |
+| merchants | name, business_area, address, avg_price, wait_time, cuisine, platform_rating, source_url, source_platform, listing_months | PK id；idx(name)(source_platform) |
+| reviews | merchant_id, external_id, username, rating, content, images, posted_at, raw, capture_time, source_url, is_suspected, credibility_level, features | UK(merchant_id,external_id)；idx(merchant_id)(credibility)(suspected) |
+| authenticity_scores | merchant_id, total_score, dim_behavior, dim_content_quality, dim_time_distribution, dim_ratio, dim_repurchase, dim_listing_months, weights, analyzed_count, filtered_count, conclusion | PK id；idx(merchant_id) |
+| analysis_reports | merchant_id, score_id, dimensions, positive_consensus, negative_consensus, controversy, keywords, top_dishes | PK id；idx(merchant_id)(score_id) |
+| notes | report_id, note_type, style, length, title, titles_alt, cover_suggestion, pages, body, hashtags, publish_suggestion | PK id；idx(report_id) |
+| analysis_tasks | merchant_id, status, progress, error, created_at, finished_at | PK id；idx(merchant_id)(status) |
+
+### 4.2 JSON 字段结构
+
+#### reviews.features
+
+见 3.2.2。
+
+#### authenticity_scores.weights
+
+```json
+{"behavior":0.25,"content_quality":0.25,"time_distribution":0.15,
+ "ratio":0.15,"repurchase":0.10,"listing_months":0.10}
+```
+
+#### analysis_reports.dimensions / keywords
+
+见 3.4.3 输出结构；共识/争议/菜品见 3.5.2。
+
+#### notes.pages（4 页）
+
+```json
+[
+  {"page":1,"type":"cover",
+   "content":{"title":"","conclusion":"","score_card":{"score":92,"analyzed":847,"filtered":231,"breakdown":{}}}},
+  {"page":2,"type":"heatmap",
+   "content":{"taste":{"红烧肉":0.78}, "environment":{}, "service":{}, "dish":{}}},
+  {"page":3,"type":"merchant",
+   "content":{"name":"","business_area":"","address":"","avg_price":0,"wait_time":""}},
+  {"page":4,"type":"top_dishes","content":[]}
+]
+```
+
+### 4.3 ER 关系
+
+```
+merchants 1 ── n reviews
+merchants 1 ── n authenticity_scores
+merchants 1 ── n analysis_reports ── 1 authenticity_scores(score_id)
+analysis_reports 1 ── n notes
+merchants 1 ── n analysis_tasks
+```
+
+---
+
+## 5. 接口详细设计
+
+### 5.1 统一约定
+
+- 响应结构：`{"code": 0, "message": "ok", "data": {...}}`
+- 时间格式：ISO 8601；请求/响应均为 `application/json`。
+
+### 5.2 API 明细
+
+#### ① GET /api/v1/merchants
+
+查询已入库商家列表。
+
+```
+响应 data:
+{ "items": [ {"id":1,"name":"×××","business_area":"国贸CBD","address":"...",
+  "avg_price":85,"cuisine":"湘菜","platform_rating":4.8,"listing_months":36} ] }
+```
+
+#### ② POST /api/v1/tasks
+
+对已入库商家创建分析任务。
+
+```
+请求: { "merchant_id": 1 }
+响应 data: { "task_id": 123 }
+```
+
+#### ③ GET /api/v1/tasks/{task_id}
+
+查询任务状态。
+
+```
+响应 data: { "status": "SUCCESS", "progress": 100, "report_id": 456, "error": null }
+```
+
+#### ④ GET /api/v1/merchants/{id}/report
+
+获取分析报告（含评分 + 共识 + 关键词 + 菜品）。
+
+#### ⑤ POST /api/v1/notes
+
+生成笔记。
+
+```
+请求: { "report_id": 456, "note_type": "种草", "style": "口语化", "length": "长篇" }
+响应 data: { "note_id": 789 }
+```
+
+#### ⑥ GET /api/v1/notes/{note_id}
+
+获取笔记完整内容（标题/正文/分页/标签）。
+
+### 5.3 错误码
+
+| code | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 40001 | 参数错误 |
+| 40401 | 商家不存在 |
+| 40402 | 报告/笔记不存在 |
+| 40901 | 任务已存在/进行中 |
+| 50001 | 分析失败 |
+| 50002 | 生成失败 |
+| 42901 | 限流 |
+
+### 5.4 模块间内部接口
+
+| 函数 | 提供方 | 说明 |
+| --- | --- | --- |
+| `upsert_merchant(ctx) -> int` | ingestion.store | 返回 merchant_id |
+| `insert_reviews(merchant_id, items) -> int` | ingestion.store | 去重入库 |
+| `detect_fake(reviews) -> None` | fake_detection | 回写 is_suspected/features |
+| `score_merchant(merchant, reviews) -> score` | scoring | 返回评分对象 |
+| `analyze_sentiment(reviews) -> dimensions` | sentiment | LLM 结构化输出 |
+| `build_report(merchant, score, dims) -> report` | summary | 组装报告 |
+| `label(r) -> HIGH/MEDIUM/LOW` | credibility | 可信度分级 |
+| `generate_note(report, opts) -> note` | generator | 生成笔记 |
+
+---
+
+## 6. 关键流程时序
+
+### 6.1 数据接入时序
+
+```
+桌面微信小程序 ──评论接口请求──▶ 美团/大众点评
+        ▲                        │
+        │ mitmproxy 代理（透明拦截）│ 响应 JSON
+        └────────────────────────┘
+                   │
+        DianpingReviewAddon.response()
+                   │ extract_shop_context / iter_reviews / extract_review
+                   ▼
+        ReviewStore.insert_reviews() ──▶ MySQL (reviews / merchants)
+```
+
+### 6.2 分析任务时序
+
+```
+Web ──POST /tasks {merchant_id}──▶ API ──创建 analysis_tasks(PENDING)──▶ MySQL
+                                        │
+                              worker 轮询（FOR UPDATE SKIP LOCKED）
+                                        │
+        ① detect_fake → ② score_merchant → ③ analyze_sentiment(LLM)
+                                        │
+        ④ build_report → 写 authenticity_scores + analysis_reports
+                                        │
+        ⑤ generate_note(LLM) → 写 notes
+                                        │
+        status=SUCCESS ──▶ Web 轮询到完成 ──▶ 展示报告/笔记
+```
+
+### 6.3 笔记生成时序
+
+```
+Web ──POST /notes {report_id, type, style, length}──▶ API
+    ──读 analysis_reports（真实数据源）──▶ generator.generate_note(LLM)
+    ──写 notes ──▶ 返回 note_id ──▶ Web 预览/复制
+```
+
+---
+
+## 7. 关键算法与提示词
+
+### 7.1 真实性评分算法
+
+见 3.3.2 伪代码。关键点：
+
+- 所有维度先归一到 0–100，再加权。
+- `analyzed_count` 与 `filtered_count` 用于笔记「数据卡」展示（样本量、剔除刷评数），必须与报告一致。
+
+### 7.2 虚假评论识别特征
+
+见 3.2.2 / 3.2.3。
+
+### 7.3 可信度判定
+
+见 3.6.2。
+
+### 7.4 LLM 提示词汇总
+
+- 语义维度抽取：3.4.3
+- 笔记生成：3.7.4
+
+**通用约束（所有提示词）**：
+1. 只基于给定输入，不得编造不存在的细节。
+2. 结构化输出，返回 JSON，不要输出 JSON 以外的文字。
+3. 提及率等数字必须是可计算的统计值，禁止估算。
+
+---
+
+## 8. 异常处理与日志
+
+### 8.1 异常处理
+
+| 场景 | 处理 |
+| --- | --- |
+| 抓包响应非 JSON | 静默跳过，debug 日志 |
+| 评论缺 external_id | 跳过入库，debug 日志 |
+| LLM 调用超时/失败 | 重试 2 次，仍失败任务置 FAILED，error 落库 |
+| 任务重复消费 | `FOR UPDATE SKIP LOCKED` + 状态机幂等 |
+| 数据库写入冲突 | `ON DUPLICATE KEY UPDATE` 覆盖 |
+
+### 8.2 日志
+
+- 任务 ID 贯穿分析→生成全链路。
+- 接入层单独记录入库条数、去重命中数、跳过数。
+- 关键指标埋点：评分耗时、LLM 耗时、生成耗时，支撑 KPI。
+
+---
+
+## 9. 配置设计
+
+| 配置项 | 说明 | 默认值 |
+| --- | --- | --- |
+| DB_URL | MySQL 连接串 | — |
+| ANTHROPIC_API_KEY | Claude 密钥 | — |
+| ANTHROPIC_MODEL | 模型 ID | 最新 Claude |
+| SCORE_WEIGHTS | 6 维权重 JSON | 见 4.2 |
+| SUSPECT_THRESHOLD | 虚假判定阈值 | 0.5 |
+| WORKER_POLL_INTERVAL | 任务轮询间隔 | 2s |
+| LLM_TIMEOUT | LLM 超时 | 60s |
+| LLM_MAX_RETRIES | LLM 重试次数 | 2 |
+
+敏感配置（密钥、DB 密码）走环境变量，不落库不提交。
+
+---
+
+## 10. 测试方案
+
+| 层次 | 内容 |
+| --- | --- |
+| 单元测试 | 评分算法、可信度判定、JSON 字段解析、去重逻辑 |
+| 集成测试 | 抓包样本 → 入库 → 分析 → 报告 → 笔记全链路 |
+| 数据一致性测试 | 笔记中每个数字与报告比对，零偏差 |
+| 离线样本测试 | 用 `dianping_review_scraper.py <resp.json>` 验证解析逻辑 |
+
+**核心验收点**：笔记生成的所有评分/样本量/提及率数字，必须能从 `analysis_reports` 逐项追溯到原始评论统计，且无编造。
+
+---
+
+## 11. 部署与运行
+
+- `docker-compose.yml`：MySQL 9.1.0 + API + worker（+ mitmproxy 由用户本机运行）。
+- 初始化：`mysql < scripts/schema.sql`。
+- 运行：API 服务 + 1 个 worker 进程（MVP 单 worker 即可，多 worker 时靠 `SKIP LOCKED` 保证并发安全）。

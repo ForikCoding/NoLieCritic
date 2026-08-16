@@ -149,6 +149,7 @@ activemq-data/
 
 # Environments
 .env
+database.ini
 .envrc
 .venv
 env/
@@ -216,3 +217,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+.claude/
+.idea/
+output/
+
+# Node / 前端
+node_modules/
+web/dist/
+web/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

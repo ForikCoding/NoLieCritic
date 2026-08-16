@@ -1,0 +1,23 @@
+# NoLieCritic dependencies
+# Install: pip install -r requirements.txt
+
+# Web framework
+fastapi>=0.110
+uvicorn[standard]>=0.29
+
+# Database (ORM + MySQL driver)
+sqlalchemy>=2.0
+pymysql>=1.1
+
+# Config & validation
+pydantic>=2.6
+pydantic-settings>=2.2
+
+# LLM (OpenAI)
+openai>=1.30
+
+# In-process cache
+cachetools>=5.3
+
+# Packet capture (ingestion layer, optional for backend core)
+mitmproxy>=10.0

@@ -1,0 +1,11 @@
+; ============================================================
+; 「真食评」数据库配置示例（database.ini.example）
+; 复制为 database.ini 并填入真实值；database.ini 含敏感信息，请勿提交到版本库
+; ============================================================
+
+[mysql]
+host = 127.0.0.1
+port = 3306
+user = root
+password = your_password
+database = noliecritic
