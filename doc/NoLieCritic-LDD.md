@@ -146,65 +146,220 @@ class RawReview:
 
 #### 3.2.1 职责
 
-对单条评论提取「文本 + 行为」双维特征，输出疑似标记 `is_suspected` 与特征明细 `features`，供评分与可信度模块复用。
+对单条评论计算「可疑分」（0~1），≥ 阈值标记 `is_suspected=1`，并把特征明细写入 `reviews.features`，供真实性评分与可信度标识模块复用。
 
-#### 3.2.2 特征定义（`reviews.features` JSON）
+#### 3.2.2 特征体系（8 个特征）
+
+| # | 特征 | 方向 | 计算方式 | 可疑分 |
+| --- | --- | --- | --- | --- |
+| 1 | `text_similarity` | 越高越可疑 | 字符 3-gram Jaccard，与同店其他评论的**最大**相似度 | ≥0.80 → +0.30 |
+| 2 | `template_match` | 命中即可疑 | 命中套话库（闭眼冲/宝藏店铺/强烈推荐…） | 命中 → +0.15 |
+| 3 | `specific_terms` | 越少越可疑 | 命中实体词（菜名/价格/时长/位置）数量 | =0 → +0.10 |
+| 4 | `rating_deviation` | 异常即可疑 | 满分且偏离店铺均值 >1 | 触发 → +0.10 |
+| 5 | `account_fresh` | 新账号可疑 | 从 `raw.feedUser.userLevel`/`postReviewCountTitle` 提取 | 新/低活跃 → +0.10 |
+| 6 | `content_length` | 越短越可疑 | 正文字符数 | <10 字 → +0.10 |
+| 7 | `has_image` | 无图可疑 | 是否含图 | 无图且好评 → +0.05 |
+| 8 | `has_proof` | 有凭证可信 | 从 `raw.consumeInfo`/`consumeTips` 提取 | 有 → -0.10（减分） |
+
+> 阈值 **≥ 0.50** 判定为疑似虚假。特征 8 为反向减分项（有真实消费凭证降可疑度）。
+
+> **设计说明**：`time_cluster`（时间集中度）暂禁用——当前 `posted_at` 由相对时间近似解析、缺年份、不可靠，待时间数据可靠后再启用。
+
+#### 3.2.3 特征计算细节
+
+**text_similarity（核心，识别模板化刷评）**
+
+```python
+def _ngram_jaccard(a: str, b: str, n=3) -> float:
+    sa = {a[i:i+n] for i in range(len(a)-n+1)}
+    sb = {b[i:i+n] for i in range(len(b)-n+1)}
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+```
+
+对每条评论，计算与同店其他评论的最大相似度。优化：只与长度相近（±30%）的评论比较，避免 O(n²) 全量两两比对。
+
+**specific_terms（实体词库）**
+
+用正则命中菜名/价格/时长/位置实体：价格（`¥`/`元`/`人均`）、时长（`分钟`/`小时`/`排队`/`等位`）、位置（`楼`/`层`/`店`/`号`）、菜品（商家菜系动态生成 + 常见词）。
+
+**account_fresh / has_proof（从 raw 提取）**
+
+- `account_fresh`：`raw.feedUser.userLevel` 低 或 `postReviewCountTitle` 含「新/暂无」→ 新账号。
+- `has_proof`：`raw.consumeInfo` 或 `consumeTips` 非空 → 有消费凭证。
+
+#### 3.2.4 识别算法（规则打分）
+
+```python
+def detect_fake(reviews: list[Review], threshold: float = 0.5) -> int:
+    for r in reviews:
+        f = build_features(r, reviews)
+        r.features = f
+        score = 0.0
+        if f["text_similarity"] >= 0.80: score += 0.30
+        if f["template_match"]:           score += 0.15
+        if f["specific_terms"] == 0:      score += 0.10
+        if f["rating_extreme"]:           score += 0.10
+        if f["account_fresh"]:            score += 0.10
+        if f["content_length"] < 10:      score += 0.10
+        if not f["has_image"] and f["positive_only"]: score += 0.05
+        if f["has_proof"]:                score -= 0.10
+        r.is_suspected = score >= threshold
+    return count
+```
+
+#### 3.2.5 features JSON 结构
 
 ```json
 {
-  "text_similarity": 0.83,        // 与同店其他评论的最高/平均相似度（0-1）
-  "template_match": true,          // 是否命中模板句式（"这家店真的绝了"等高频套话）
-  "content_length": 12,            // 正文字符数
-  "has_image": false,              // 是否含图
-  "specific_terms": 0,             // 具体实体词命中数（菜名/价格/时长/位置）
-  "rating_deviation": 1.6,         // 与店铺均值评分差
-  "time_cluster": 0.71,            // 与最近一条评论的时间间隔集中度
-  "account_fresh": true,           // 账号是否新/低活跃
-  "positive_only": true            // 是否仅发好评
+  "text_similarity": 0.83,
+  "template_match": false,
+  "specific_terms": 3,
+  "rating_deviation": 0.71,
+  "rating_extreme": false,
+  "account_fresh": false,
+  "content_length": 104,
+  "has_image": true,
+  "has_proof": true,
+  "positive_only": true,
+  "suspect_score": 0.15
 }
 ```
 
-#### 3.2.3 规则层判定
+#### 3.2.6 配置项
 
 ```python
-def detect_fake(reviews: list[Review]) -> list[FakeVerdict]:
-    for r in reviews:
-        feats = build_features(r, reviews)
-        score = 0.0
-        score += 0.30 if feats.text_similarity > 0.85 else 0
-        score += 0.20 if feats.template_match else 0
-        score += 0.15 if feats.content_length < 5 else 0
-        score += 0.15 if not feats.has_image and feats.positive_only else 0
-        score += 0.20 if feats.time_cluster > 0.8 else 0
-        r.is_suspected = score >= 0.5
-        r.features = feats
+suspect_threshold: float = 0.5        # 可疑分阈值
+similarity_threshold: float = 0.80    # 文本相似度阈值
+template_patterns: list[str] = [...]  # 套话库
 ```
 
-#### 3.2.4 模型层（V1 后迭代）
+#### 3.2.7 测试方案
 
-- 先用规则层产出标注数据，训练轻量分类器（逻辑回归 / 梯度提升），输入 `features` 向量，输出 `fake_prob`。
-- 规则与模型分数可加权融合，阈值可配置。
+- 单元测试：`text_similarity` 相似度、模板命中、实体词提取、raw 字段提取。
+- 集成测试：对真实评论跑 `detect_fake`，按可疑分排序，人工抽检 top 样本的准确率。
+
+#### 3.2.8 模型层（V1 后迭代）
+
+##### 动机
+
+规则层是手写 if-else（8 特征 + 手拍权重 + 手拍阈值），可解释、可快速上线，但阈值/权重缺乏数据依据，且学不会复杂特征组合。模型层用机器学习从数据里自动学习最优权重、阈值与特征组合。
+
+##### 演进三阶段
+
+```
+V1（当前）           V1 后（迭代）          V2+（成熟）
+纯规则层  ──────▶  规则 + 模型融合  ──────▶  模型为主
+手写规则           标注数据训练分类器        端到端模型
+```
+
+**阶段 1：纯规则层（V1）**
+
+即 3.2.4 的规则打分，先跑通，能标记明显可疑的评论。
+
+**阶段 2：规则 + 模型融合（核心）**
+
+- **第 1 步 产出标注数据**：跑 `detect_fake()` 得到每条评论可疑分，按可疑分排序，人工抽检 top N（高分可疑）与 bottom N（低分可信）样本，打标签 `0=真实 / 1=刷评`，得到 `{特征向量 + 人工标签}` 数据集。规则层在此的作用是「缩小人工标注范围」。
+- **第 2 步 训练分类器**：输入 8 个特征向量，输出 `fake_prob`（0~1）。模型选择：逻辑回归（可解释、输出概率、轻量，MVP 首选）或梯度提升 LightGBM/XGBoost（准确率高、可组合特征、可解释性差）。
+- **第 3 步 加权融合**：
+
+```python
+final_score = α × rule_score + (1 - α) × fake_prob
+is_suspected = final_score >= threshold
+```
+
+`α` 从 1.0（纯规则）起，随模型准确率提升逐步降到 0.5 甚至 0.3，平滑过渡。
+
+**阶段 3：模型为主（V2+）**
+
+可加入原始文本特征（TF-IDF/词向量），不再依赖手工特征；时间数据可靠后补回 `time_cluster`；甚至端到端输入评论文本直接输出刷评概率。
+
+##### 评估指标
+
+- **精确率 Precision**：标记虚假中真虚假的比例（本项目优先，宁可少杀不可错杀——错杀真实好评会污染笔记素材）
+- **召回率 Recall**：真虚假中识别出的比例
+- 迭代闭环：标注 → 训练 → 预测 → 人工校验误判 → 补充标注 → 再训练
+
+##### 注意事项
+
+冷启动（模型依赖规则层产数据）、数据漂移（刷评手段变化需定期重训）、可解释性（逻辑回归权重比梯度提升好解释）。
 
 ---
 
 ### 3.3 真实性评分模块（scoring）
 
-#### 3.3.1 评分公式
+#### 3.3.1 定位
+
+商家级别的评分，回答「这家店的整体评论有多少可信」。虚假识别是「单条评论」打假，真实性评分是「整个商家」算总账——把虚假识别的结果汇总成商家 0~100 分。
+
+#### 3.3.2 评分公式
 
 ```
-总分 = Σ(维度得分_i × 权重_i)，维度得分 ∈ [0, 100]，越高越「正常/可信」
+总分 = Σ(维度得分 × 权重)，维度得分 ∈ [0, 100]，越高越「正常/可信」
 ```
 
-| 维度 | 权重 | 计算方法（概要） |
+| 维度 | 权重 | 核心问题 |
 | --- | --- | --- |
-| 评论者行为异常度 | 25% | 由虚假识别模块的异常比例/相似度反推 |
-| 评论内容质量 | 25% | 真实评论的内容具体度均值 |
-| 时间分布合理性 | 15% | 好评时间爆发度（越低越正常） |
-| 差评与好评比例 | 15% | 差评率与经验区间的偏离度 |
-| 用户复购关联 | 10% | 带消费凭证/复购信号评论占比 |
-| 收录时长 | 10% | `listing_months` 归一化 |
+| 评论者行为异常度 | 25% | 有没有刷评行为（模板化、集中好评）？ |
+| 评论内容质量 | 25% | 真实评论写得具体吗、有图吗？ |
+| 时间分布合理性 | 15% | 好评是自然分布还是集中爆发？ |
+| 差评与好评比例 | 15% | 好差评比例正常吗（还是全好评）？ |
+| 用户复购关联 | 10% | 评论者是真消费过，还是白嫖刷的？ |
+| 收录时长 | 10% | 商家开了多久（老店更稳）？ |
 
-#### 3.3.2 算法伪代码
+#### 3.3.3 维度详解
+
+**维度 1：评论者行为异常度（25%）**
+
+```
+behavior = 100 - (avg_text_similarity × 60 + avg_time_burst × 40)
+```
+
+相似度越高、时间越集中 → 扣分越多。举例：800 条评论里 600 条都是「这家店真的绝了，闭眼冲」，相似度极高 → 行为异常度得分低。
+
+**维度 2：评论内容质量（25%）**
+
+```
+quality = avg(specific_terms × 20 + has_image × 20 + min(content_length/100, 1) × 60)
+```
+
+只统计 `real`（非疑似虚假）评论，避免刷评拉低质量分。三项满分 20/20/60，合计 100。
+
+**维度 3：时间分布合理性（15%）**
+
+```
+time_dist = 100 - avg_time_burst × 100
+```
+
+> ⚠️ 依赖 `time_cluster`，当前该特征暂禁用（`posted_at` 由相对时间近似解析、缺年份、不可靠），故此维度暂恒为满分；待时间数据可靠后启用。
+
+**维度 4：差评与好评比例（15%）**
+
+```
+neg_rate = 差评数(<3分) / 真实评论总数
+ratio = 100 - |neg_rate - 0.15| / 0.3 × 100
+```
+
+差评率 = 15% → 满分；0% 或 30% → 50 分。好评过多本身是刷分嫌疑信号。
+
+**维度 5：用户复购关联（10%）**
+
+```
+repurchase = (有消费凭证评论数 / 真实评论总数) × 100
+```
+
+依赖 `features.has_proof`（从 raw 的 `consumeInfo`/`consumeTips` 提取）。
+
+**维度 6：收录时长（10%）**
+
+```
+listing = min(listing_months / 36, 1) × 100
+```
+
+依赖 `merchant.listing_months`，收录 36 个月以上满分。
+
+#### 3.3.4 算法伪代码
 
 ```python
 def score_merchant(merchant, reviews) -> AuthenticityScore:
@@ -226,9 +381,35 @@ def score_merchant(merchant, reviews) -> AuthenticityScore:
     conclusion = "可信度高" if total >= 80 else ("基本可信" if total >= 60 else "谨慎推荐")
 ```
 
-#### 3.3.3 输出
+#### 3.3.5 结论映射
 
-写入 `authenticity_scores`：`total_score`、6 个 `dim_*`、`weights`、`analyzed_count`、`filtered_count`、`conclusion`。
+```
+total >= 80       → "可信度高"（推荐种草）
+60 <= total < 80  → "基本可信"（可参考）
+total < 60        → "谨慎推荐"（建议生成避雷笔记）
+```
+
+PRD 规则：评分 < 60 → 提示「评论可信度较低，建议谨慎推荐」，引导生成避雷笔记。
+
+#### 3.3.6 完整例子（PRD 92 分商家）
+
+| 维度 | 权重 | 维度得分 | 加权 |
+| --- | --- | --- | --- |
+| 行为异常度 | 25% | 90 | 22.5 |
+| 内容质量 | 25% | 94 | 23.5 |
+| 时间分布 | 15% | 88 | 13.2 |
+| 好差评比例 | 15% | 92 | 13.8 |
+| 复购关联 | 10% | 96 | 9.6 |
+| 收录时长 | 10% | 94 | 9.4 |
+| 合计 | | | 92 |
+
+#### 3.3.7 输出
+
+写入 `authenticity_scores`：`total_score`、6 个 `dim_*`、`weights`、`analyzed_count`、`filtered_count`、`conclusion`。`filtered_count`（剔除疑似评论数）会显示在笔记数据卡，是「数据可追溯」的关键数字。
+
+#### 3.3.8 前后衔接
+
+虚假识别(3.2) → 评分(3.3) → 报告/笔记。输入 `is_suspected` + `features` + `listing_months`，输出评分对象。
 
 ---
 
