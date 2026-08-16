@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
 
-app = FastAPI(title="真食评 NoLieCritic", version="0.1.0")
+app = FastAPI(title="真探 NoLieCritic", version="0.1.0")
 
 # 允许前端开发服务器跨域访问
 app.add_middleware(

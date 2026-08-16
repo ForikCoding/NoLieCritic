@@ -4,7 +4,7 @@ from __future__ import annotations
 from app.models.models import AnalysisReport
 
 # 固定话题标签（菜系标签由报告动态拼接）
-_BASE_HASHTAGS = ["#探店", "#真食评", "#真实测评"]
+_BASE_HASHTAGS = ["#探店", "#真探", "#真实测评"]
 
 
 def generate_title(report: AnalysisReport, note_type: str, style: str) -> dict:

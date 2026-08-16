@@ -1,7 +1,7 @@
 [project]
 name = "noliecritic"
 version = "0.1.0"
-description = "真食评 - 基于真实评论生成小红书探店笔记"
+description = "真探 - 基于真实评论生成小红书探店笔记"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110",

@@ -1,7 +1,7 @@
 <template>
   <div class="app">
     <header class="app-header">
-      <router-link to="/" class="logo">🍜 真食评</router-link>
+      <router-link to="/" class="logo">🍜 真探</router-link>
       <span class="tagline">不看刷出来的高分，只看吃出来的真相</span>
     </header>
     <main class="app-main">
