@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import MerchantList from '../views/MerchantList.vue'
 import MerchantDetail from '../views/MerchantDetail.vue'
+import UserList from '../views/UserList.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -12,6 +13,7 @@ const router = createRouter({
       component: MerchantDetail,
       props: true,
     },
+    { path: '/users', name: 'user-list', component: UserList },
   ],
 })
 

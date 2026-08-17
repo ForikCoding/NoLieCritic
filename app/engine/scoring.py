@@ -50,9 +50,8 @@ def score_merchant(merchant: Merchant, reviews: list[Review]) -> AuthenticitySco
     neg_rate = len(neg) / len(real) if real else 0.0
     ratio = _clamp(100 - abs(neg_rate - 0.15) / 0.3 * 100)
 
-    # 5. 用户复购关联
-    with_proof = [r for r in real if (r.features or {}).get("has_proof")]
-    repurchase = _clamp(len(with_proof) / len(real) * 100) if real else 0.0
+    # 5. 用户复购关联（has_proof 暂禁用，数据源不支持，暂按 0 分）
+    repurchase = 0.0  # TODO: 抓到用户主页/消费记录接口后启用
 
     # 6. 收录时长（36 个月封顶）
     listing = _clamp((merchant.listing_months or 0) / 36 * 100)

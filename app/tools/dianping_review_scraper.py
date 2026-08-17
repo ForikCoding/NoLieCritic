@@ -196,6 +196,24 @@ def extract_review(record: Dict[str, Any]) -> Dict[str, Any]:
         user = _find_value(feed_user, _USER)
         avatar = avatar or _find_value(feed_user, {"avatar", "useravatar", "headimg", "headimgurl", "icon", "face"})
 
+    # 平台用户 ID（从 feedUser 提取，用于用户画像）
+    user_id = None
+    user_level = None
+    if isinstance(feed_user, dict):
+        user_id = feed_user.get("userId") or feed_user.get("lUserId")
+        # 用户等级（Lv）：在 feedUser.pendants[0].extraInfo 的 lv 字段（JSON 字符串）
+        pendants = feed_user.get("pendants") or []
+        if pendants and isinstance(pendants[0], dict):
+            ei = pendants[0].get("extraInfo")
+            if ei:
+                try:
+                    d = json.loads(ei) if isinstance(ei, str) else ei
+                    lv = d.get("lv")
+                    if lv is not None:
+                        user_level = int(lv)
+                except (ValueError, TypeError):
+                    pass
+
     rating = _find_value(record, _RATING)
     # 大众点评 star 字段为 10 倍表示（45 = 4.5 星），归一为 0-5 星
     if isinstance(rating, (int, float)) and rating > 10:
@@ -204,7 +222,9 @@ def extract_review(record: Dict[str, Any]) -> Dict[str, Any]:
     result = {
         "id": _find_value(record, _ID),
         "user": user,
+        "user_id": str(user_id) if user_id is not None else None,
         "avatar": avatar,
+        "user_level": user_level,
         "rating": rating,
         "time": _find_value(record, _TIME),
         "content": _find_value(record, _CONTENT),
@@ -349,6 +369,9 @@ def _to_raw_review(record: Dict[str, Any], source_url: str | None = None) -> "Ra
     return RawReview(
         external_id=record.get("id"),
         username=record.get("user"),
+        user_id=record.get("user_id"),
+        avatar=record.get("avatar"),
+        user_level=record.get("user_level"),
         rating=_to_float(record.get("rating")),
         content=record.get("content"),
         images=record.get("images"),

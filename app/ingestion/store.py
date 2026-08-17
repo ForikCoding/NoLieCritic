@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models.models import Merchant, Review
+from app.models.models import Merchant, Review, User
 
 
 def _parse_posted_at(time_str: str | None) -> datetime | None:
@@ -54,6 +54,9 @@ class ShopContext:
 class RawReview:
     external_id: str | None
     username: str | None
+    user_id: str | None          # 平台用户 ID（feedUser.userId）
+    avatar: str | None           # 头像 URL
+    user_level: int | None       # 用户等级（Lv）
     rating: float | None
     content: str | None
     images: list | None
@@ -107,6 +110,48 @@ class ReviewStore:
             session.commit()
             return merchant.id
 
+    def _upsert_user(self, session: Session, item: RawReview, merchant_id: int) -> int | None:
+        """用户信息 upsert + 画像增量更新，返回 user.id（无 user_id 时返回 None）。"""
+        if not item.user_id:
+            return None
+        user = session.execute(
+            select(User).where(User.external_id == item.user_id)
+        ).scalar_one_or_none()
+        if user is None:
+            user = User(external_id=item.user_id, nickname=item.username)
+            session.add(user)
+            session.flush()
+
+        # 基础信息补全（有值才覆盖）
+        if item.username and not user.nickname:
+            user.nickname = item.username
+        if item.avatar and not user.avatar:
+            user.avatar = item.avatar
+        if item.user_level and not user.user_level:
+            user.user_level = item.user_level
+
+        # 增量更新用户画像（profile）
+        profile = dict(user.profile or {})
+        prev_count = profile.get("review_count", 0)
+        new_count = prev_count + 1
+        rating = float(item.rating) if item.rating is not None else 0.0
+        is_pos = 1.0 if rating >= 4 else 0.0
+        has_img = 1.0 if item.images else 0.0
+        content_len = len(item.content or "")
+        profile["review_count"] = new_count
+        profile["avg_rating"] = (float(profile.get("avg_rating", 0.0)) * prev_count + rating) / new_count
+        profile["positive_ratio"] = (float(profile.get("positive_ratio", 0.0)) * prev_count + is_pos) / new_count
+        profile["avg_content_length"] = (float(profile.get("avg_content_length", 0.0)) * prev_count + content_len) / new_count
+        profile["image_ratio"] = (float(profile.get("image_ratio", 0.0)) * prev_count + has_img) / new_count
+        # 商家去重计数
+        merchant_ids = set(profile.get("merchant_ids", []))
+        merchant_ids.add(merchant_id)
+        profile["merchant_ids"] = list(merchant_ids)
+        profile["merchant_count"] = len(merchant_ids)
+        user.profile = profile
+
+        return user.id
+
     def insert_reviews(self, merchant_id: int, items: list[RawReview]) -> int:
         """批量写入评论，返回新增条数。
 
@@ -118,9 +163,11 @@ class ReviewStore:
             for item in items:
                 if not item.external_id:
                     continue
+                user_id = self._upsert_user(session, item, merchant_id)
                 session.add(
                     Review(
                         merchant_id=merchant_id,
+                        user_id=user_id,
                         external_id=item.external_id,
                         username=item.username,
                         rating=item.rating,

@@ -14,8 +14,16 @@ export function getMerchant(id) {
   return api.get(`/merchants/${id}`).then((r) => r.data.data)
 }
 
-export function listReviews(merchantId) {
-  return api.get(`/merchants/${merchantId}/reviews`).then((r) => r.data.data.items)
+export function listReviews(merchantId, page = 1, pageSize = 20) {
+  return api
+    .get(`/merchants/${merchantId}/reviews`, { params: { page, page_size: pageSize } })
+    .then((r) => r.data.data)
+}
+
+export function listUsers(page = 1, pageSize = 20) {
+  return api
+    .get('/users', { params: { page, page_size: pageSize } })
+    .then((r) => r.data.data)
 }
 
 export default api

@@ -9,11 +9,13 @@ from app.models.models import (
     Note,
     Review,
     TaskStatus,
+    User,
 )
 
 __all__ = [
     "Base",
     "Merchant",
+    "User",
     "Review",
     "AuthenticityScore",
     "AnalysisReport",

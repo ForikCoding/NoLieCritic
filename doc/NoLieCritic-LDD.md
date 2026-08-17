@@ -83,8 +83,11 @@ class ReviewStore:
     def upsert_merchant(self, ctx: ShopContext) -> int:
         """商家信息 upsert，返回 merchant_id。"""
 
+    def _upsert_user(self, session, user_id, nickname) -> int | None:
+        """用户信息 upsert，返回 user.id（无 user_id 返回 None）。"""
+
     def insert_reviews(self, merchant_id: int, items: list[RawReview]) -> int:
-        """批量写入评论；按 (merchant_id, external_id) 去重；返回新增条数。"""
+        """批量写入评论：先 upsert 用户，再写评论并关联 user_id。"""
 
 # app/tools/dianping_review_scraper.py（现有代码，改造点）
 class DianpingReviewAddon:
@@ -92,8 +95,8 @@ class DianpingReviewAddon:
         # 1. host/path 匹配（沿用现有启发式）
         # 2. json.loads(text)
         # 3. extract_shop_context(url, data) -> ShopContext
-        # 4. iter_reviews(data) -> 逐条 extract_review()
-        # 5. 调 ReviewStore.insert_reviews(...) 直连 MySQL（MVP 改造点，替换 JSONL 输出）
+        # 4. iter_reviews(data) -> 逐条 extract_review()（含 feedUser 用户信息提取）
+        # 5. 调 ReviewStore.insert_reviews(...) 直连 MySQL（替换 JSONL 输出）
 ```
 
 #### 3.1.3 处理逻辑
@@ -104,10 +107,13 @@ response 事件
   ├─ 响应非 JSON → 跳过
   ├─ extract_shop_context：优先从 URL 查询串取 shop_id/shop_name，其次从响应体顶层取
   ├─ iter_reviews：递归扫描，命中「正文 + 用户/评分/时间之一」即视为一条评论
-  ├─ extract_review：规整为 {external_id, username, rating, content, images, posted_at, raw}
+  ├─ extract_review：规整为 {external_id, username, user_id, rating, content, images, posted_at, raw}
+  │     └─ 从 feedUser 提取 userId/lUserId、nickname、avatar、userLevel、postReviewCountTitle
   └─ ReviewStore：
        merchant_id = upsert_merchant(shop)
-       insert_reviews(merchant_id, items)  # INSERT ... ON DUPLICATE KEY UPDATE
+       insert_reviews(merchant_id, items)
+         └─ 每条评论：user_id = _upsert_user(评论的 user_id, username)
+              └─ 更新 users 基础字段 + 增量更新 profile
 ```
 
 #### 3.1.4 去重与幂等
@@ -128,17 +134,52 @@ class ShopContext:
     avg_price: float | None
     wait_time: str | None
     cuisine: str | None
+    platform_rating: float | None
 
 @dataclass
 class RawReview:
     external_id: str | None
     username: str | None      # 脱敏昵称
+    user_id: str | None       # 平台用户 ID（feedUser.userId）
     rating: float | None
     content: str | None
     images: list | None
     posted_at: str | None
+    source_url: str | None
     raw: dict
 ```
+
+#### 3.1.6 用户信息与画像更新
+
+数据接入层从评论的 `feedUser` 提取用户信息，并维护 `users` 表。
+
+**基础信息提取**（`extract_review`）：
+
+| 字段 | 来源 |
+| --- | --- |
+| `user_id` | `feedUser.userId` / `lUserId` |
+| `nickname` | `feedUser.userName`（脱敏） |
+| `avatar` | `feedUser.avatar` |
+| `user_level` | `feedUser.pendants[0].extraInfo.lv`（JSON 字符串，解析后转 int） |
+
+**upsert 用户**（`_upsert_user`）：
+
+- 按 `external_id` 幂等 upsert，无 `user_id` 时跳过（匿名用户不入库）。
+
+**增量更新用户画像（`users.profile`）**：
+
+每次接入评论，增量更新该用户的基础画像：
+
+| 字段 | 更新方式 |
+| --- | --- |
+| `review_count` | +1 |
+| `avg_rating` | 加权平均 |
+| `positive_ratio` | 好评占比重算 |
+| `merchant_count` | 商家去重计数 |
+| `avg_content_length` | 平均长度 |
+| `image_ratio` | 带图占比 |
+
+> 复杂的用户画像（`max_self_similarity` 自相似度）与异常行为判定（`abnormal_flags` / `is_fake_account`）在分析阶段（3.2.9）计算，数据接入层只做基础统计。
 
 ---
 
@@ -148,22 +189,24 @@ class RawReview:
 
 对单条评论计算「可疑分」（0~1），≥ 阈值标记 `is_suspected=1`，并把特征明细写入 `reviews.features`，供真实性评分与可信度标识模块复用。
 
-#### 3.2.2 特征体系（8 个特征）
+#### 3.2.2 特征体系（7 个特征）
 
 | # | 特征 | 方向 | 计算方式 | 可疑分 |
 | --- | --- | --- | --- | --- |
 | 1 | `text_similarity` | 越高越可疑 | 字符 3-gram Jaccard，与同店其他评论的**最大**相似度 | ≥0.80 → +0.30 |
 | 2 | `template_match` | 命中即可疑 | 命中套话库（闭眼冲/宝藏店铺/强烈推荐…） | 命中 → +0.15 |
 | 3 | `specific_terms` | 越少越可疑 | 命中实体词（菜名/价格/时长/位置）数量 | =0 → +0.10 |
-| 4 | `rating_deviation` | 异常即可疑 | 满分且偏离店铺均值 >1 | 触发 → +0.10 |
-| 5 | `account_fresh` | 新账号可疑 | 从 `raw.feedUser.userLevel`/`postReviewCountTitle` 提取 | 新/低活跃 → +0.10 |
-| 6 | `content_length` | 越短越可疑 | 正文字符数 | <10 字 → +0.10 |
-| 7 | `has_image` | 无图可疑 | 是否含图 | 无图且好评 → +0.05 |
-| 8 | `has_proof` | 有凭证可信 | 从 `raw.consumeInfo`/`consumeTips` 提取 | 有 → -0.10（减分） |
+| 4 | `rating_extreme` | 异常即可疑 | 满分且偏离店铺均值 >1 | 触发 → +0.10 |
+| 5 | `content_length` | 越短越可疑 | 正文字符数 | <10 字 → +0.10 |
+| 6 | `has_image` | 无图可疑 | 是否含图 | 无图且好评 → +0.05 |
+| 7 | `positive_only` | 配合 has_image | 是否仅发好评（rating ≥ 4） | — |
 
-> 阈值 **≥ 0.50** 判定为疑似虚假。特征 8 为反向减分项（有真实消费凭证降可疑度）。
+> 阈值 **≥ 0.50** 判定为疑似虚假。
 
-> **设计说明**：`time_cluster`（时间集中度）暂禁用——当前 `posted_at` 由相对时间近似解析、缺年份、不可靠，待时间数据可靠后再启用。
+> **设计说明**（暂禁用的特征）：
+> - `time_cluster`（时间集中度）暂禁用——`posted_at` 由相对时间近似解析、缺年份、不可靠。
+> - `has_proof`（消费凭证）暂禁用——`raw.consumeInfo`/`consumeTips` 评论接口不返回。
+> - `account_fresh`（新账号）已移到用户级识别（3.2.9 的 `new_account` 异常标记）。
 
 #### 3.2.3 特征计算细节
 
@@ -184,11 +227,6 @@ def _ngram_jaccard(a: str, b: str, n=3) -> float:
 
 用正则命中菜名/价格/时长/位置实体：价格（`¥`/`元`/`人均`）、时长（`分钟`/`小时`/`排队`/`等位`）、位置（`楼`/`层`/`店`/`号`）、菜品（商家菜系动态生成 + 常见词）。
 
-**account_fresh / has_proof（从 raw 提取）**
-
-- `account_fresh`：`raw.feedUser.userLevel` 低 或 `postReviewCountTitle` 含「新/暂无」→ 新账号。
-- `has_proof`：`raw.consumeInfo` 或 `consumeTips` 非空 → 有消费凭证。
-
 #### 3.2.4 识别算法（规则打分）
 
 ```python
@@ -201,10 +239,8 @@ def detect_fake(reviews: list[Review], threshold: float = 0.5) -> int:
         if f["template_match"]:           score += 0.15
         if f["specific_terms"] == 0:      score += 0.10
         if f["rating_extreme"]:           score += 0.10
-        if f["account_fresh"]:            score += 0.10
         if f["content_length"] < 10:      score += 0.10
         if not f["has_image"] and f["positive_only"]: score += 0.05
-        if f["has_proof"]:                score -= 0.10
         r.is_suspected = score >= threshold
     return count
 ```
@@ -216,13 +252,10 @@ def detect_fake(reviews: list[Review], threshold: float = 0.5) -> int:
   "text_similarity": 0.83,
   "template_match": false,
   "specific_terms": 3,
-  "rating_deviation": 0.71,
-  "rating_extreme": false,
-  "account_fresh": false,
   "content_length": 104,
   "has_image": true,
-  "has_proof": true,
   "positive_only": true,
+  "rating": 4.5,
   "suspect_score": 0.15
 }
 ```
@@ -284,6 +317,87 @@ is_suspected = final_score >= threshold
 ##### 注意事项
 
 冷启动（模型依赖规则层产数据）、数据漂移（刷评手段变化需定期重训）、可解释性（逻辑回归权重比梯度提升好解释）。
+
+#### 3.2.9 用户画像 + 刷评论账号判定（用户级识别）
+
+##### 职责
+
+在单条评论识别之外，**聚合同一用户的评论形成用户画像**，识别刷评论账号，并把账号判定结果反哺单条评论的可疑度。核心价值：跨商家聚合——同一账号在多家店集中刷好评，单条评论看不出，聚合到用户维度就暴露。
+
+##### 用户画像（`users.profile` JSON）
+
+| 字段 | 计算 | 说明 |
+| --- | --- | --- |
+| `avg_rating` | 该用户所有评论的平均评分 | 越高越像「专职刷好评」 |
+| `positive_ratio` | 评分 ≥4 的评论占比 | 好评占比 |
+| `review_count` | 该用户评论总数 | 评论量 |
+| `avg_content_length` | 平均评论长度 | 模板化刷评通常较短 |
+| `image_ratio` | 带图评论占比 | 刷评常盗图/无图 |
+| `merchant_count` | 评论过的不同商家数 | 跨商家广度 |
+| `max_self_similarity` | 该用户自己评论间的最大相似度 | 复用自己话术的刷评 |
+
+##### 异常行为标记（`users.abnormal_flags` JSON）
+
+| 标记 | 判定条件 |
+| --- | --- |
+| `concentrated_rating` | `positive_ratio ≥ 0.9` 且 `review_count ≥ 5`（几乎全好评） |
+| `template_text` | 该用户命中模板句式的评论占比 ≥ 0.5 |
+| `high_self_similarity` | `max_self_similarity ≥ 0.7`（自己评论高度雷同） |
+| `new_account` | `user_level` 低 或 `review_count` 少（新账号/低活跃） |
+| `cross_merchant_spam` | `merchant_count ≥ 3` 且 `positive_ratio ≥ 0.9`（跨店集中刷好评） |
+| `burst_review` | 评论时间集中爆发（**暂禁用**，依赖不可靠的时间数据） |
+
+##### 刷评论账号判定
+
+```
+异常命中数 = sum(abnormal_flags 为 true 的项)
+is_fake_account = 异常命中数 >= 2
+```
+
+命中 ≥2 个异常 → 判定为刷评论账号（写回 `users.is_fake_account` 与 `abnormal_flags`）。
+
+##### 反哺单条评论
+
+刷评论账号的判定结果回写单条评论：
+
+```python
+# 单条评论可疑分 = 规则分 + 用户级加分
+r.suspect_score = rule_score + (0.20 if user.is_fake_account else 0)
+r.is_suspected = r.suspect_score >= threshold
+```
+
+即：若评论作者是刷评论账号，该评论可疑分 +0.20。
+
+##### 算法伪代码
+
+```python
+def detect_fake(reviews, all_user_reviews):
+    # ① 单条评论特征 + 规则打分
+    for r in reviews:
+        r.features = build_features(r, reviews)
+        r.suspect_score = rule_score(r.features)
+
+    # ② 按用户聚合画像（跨商家）
+    for user, user_reviews in group_by_user(all_user_reviews):
+        profile = build_user_profile(user_reviews)
+        user.profile = profile
+        user.abnormal_flags = detect_abnormal(profile)
+
+        # ③ 刷评论账号判定
+        user.is_fake_account = sum(user.abnormal_flags.values()) >= 2
+
+    # ④ 反哺单条评论
+    for r in reviews:
+        if r.user_id and user_is_fake(r.user_id):
+            r.suspect_score += 0.20
+        r.is_suspected = r.suspect_score >= threshold
+```
+
+##### 执行时机与数据依赖
+
+- 在单条评论识别（3.2.4）之后执行，作为虚假识别的「用户级增强」。
+- 数据依赖 `users` 表 + `reviews.user_id` 关联，跨商家聚合需查询该用户在所有商家的评论。
+- `burst_review`（时间爆发）暂禁用，待时间数据可靠后启用。
 
 ---
 
@@ -349,7 +463,7 @@ ratio = 100 - |neg_rate - 0.15| / 0.3 × 100
 repurchase = (有消费凭证评论数 / 真实评论总数) × 100
 ```
 
-依赖 `features.has_proof`（从 raw 的 `consumeInfo`/`consumeTips` 提取）。
+> ⚠️ 依赖 `features.has_proof`，当前该特征暂禁用（`raw.consumeInfo`/`consumeTips` 评论接口不返回），故此维度暂恒为 0 分；待抓到用户主页/消费记录接口后启用。
 
 **维度 6：收录时长（10%）**
 
@@ -373,7 +487,7 @@ def score_merchant(merchant, reviews) -> AuthenticityScore:
     time_dist = 100 - time_burst(pos) * 100
     neg_rate = len([r for r in real if (r.rating or 5) < 3]) / max(len(real), 1)
     ratio = 100 - clamp(abs(neg_rate - 0.15) / 0.3) * 100  # 经验差评率 ~15%
-    repurchase = min(len([r for r in real if r.features.get("has_proof")]) / max(len(real), 1), 1) * 100
+    repurchase = 0  # has_proof 暂禁用，暂按 0 分（TODO: 数据源支持后启用）
     listing = min(merchant.listing_months / 36, 1) * 100
 
     dims = {behavior, quality, time_dist, ratio, repurchase, listing}
@@ -490,8 +604,8 @@ PRD 规则：评分 < 60 → 提示「评论可信度较低，建议谨慎推荐
 
 | 等级 | 存储值 | 判定 |
 | --- | --- | --- |
-| 🟢 高可信 | HIGH | 有消费凭证 + 内容具体 + 含图 + 账号正常 |
-| 🟡 中可信 | MEDIUM | 内容较具体，但缺消费凭证或账号较新 |
+| 🟢 高可信 | HIGH | 内容具体（specific_terms ≥ 2）+ 含图 |
+| 🟡 中可信 | MEDIUM | 其余 |
 | 🔴 低可信 | LOW | 模板化 / 账号异常 / 疑似刷评 |
 
 #### 3.6.2 判定逻辑
@@ -501,7 +615,7 @@ def label(r) -> str:
     f = r.features
     if r.is_suspected or f.template_match or f.text_similarity > 0.85:
         return "LOW"
-    if f.has_proof and f.has_image and f.specific_terms >= 2 and not f.account_fresh:
+    if f.has_image and f.specific_terms >= 2:
         return "HIGH"
     return "MEDIUM"
 ```

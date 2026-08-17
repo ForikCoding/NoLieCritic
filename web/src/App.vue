@@ -2,6 +2,10 @@
   <div class="app">
     <header class="app-header">
       <router-link to="/" class="logo">🍜 真探</router-link>
+      <nav class="nav">
+        <router-link to="/" class="nav-link" active-class="active">商家</router-link>
+        <router-link to="/users" class="nav-link" active-class="active">用户</router-link>
+      </nav>
       <span class="tagline">不看刷出来的高分，只看吃出来的真相</span>
     </header>
     <main class="app-main">
@@ -57,6 +61,25 @@ body {
   font-weight: 700;
   color: var(--primary);
   text-decoration: none;
+}
+
+.nav {
+  display: flex;
+  gap: 8px;
+}
+
+.nav-link {
+  font-size: 14px;
+  color: var(--text-secondary);
+  text-decoration: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+}
+
+.nav-link.active {
+  color: var(--primary);
+  background: var(--primary-light);
+  font-weight: 600;
 }
 
 .tagline {

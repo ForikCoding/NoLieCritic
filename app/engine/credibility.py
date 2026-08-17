@@ -11,18 +11,13 @@ def label(review: Review) -> CredibilityLevel:
     """根据 features 判定可信度等级并回写。
 
     - LOW：疑似刷评 / 模板化 / 高相似度
-    - HIGH：有消费凭证 + 内容具体 + 含图 + 账号正常
+    - HIGH：内容具体（specific_terms ≥ 2）+ 含图
     - MEDIUM：其余
     """
     f = review.features or {}
     if review.is_suspected or f.get("template_match") or f.get("text_similarity", 0) > 0.85:
         level = CredibilityLevel.LOW
-    elif (
-        f.get("has_proof")
-        and f.get("has_image")
-        and f.get("specific_terms", 0) >= 2
-        and not f.get("account_fresh")
-    ):
+    elif f.get("has_image") and f.get("specific_terms", 0) >= 2:
         level = CredibilityLevel.HIGH
     else:
         level = CredibilityLevel.MEDIUM

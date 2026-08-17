@@ -74,11 +74,33 @@ class Merchant(Base):
     )
 
 
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        Index("uk_users_external_id", "external_id", unique=True),
+        Index("idx_users_fake", "is_fake_account"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    external_id: Mapped[str | None] = mapped_column(String(64))  # 平台用户 ID
+    nickname: Mapped[str | None] = mapped_column(String(128))
+    avatar: Mapped[str | None] = mapped_column(String(512))
+    user_level: Mapped[int | None] = mapped_column(Integer)
+    profile: Mapped[dict | None] = mapped_column(JSON)
+    abnormal_flags: Mapped[dict | None] = mapped_column(JSON)
+    is_fake_account: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
 class Review(Base):
     __tablename__ = "reviews"
     __table_args__ = (
         Index("uk_reviews_merchant_external", "merchant_id", "external_id", unique=True),
         Index("idx_reviews_merchant", "merchant_id"),
+        Index("idx_reviews_user", "user_id"),
         Index("idx_reviews_credibility", "credibility_level"),
         Index("idx_reviews_suspected", "is_suspected"),
     )
@@ -86,6 +108,9 @@ class Review(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     merchant_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("merchants.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL")
     )
     external_id: Mapped[str | None] = mapped_column(String(64))
     username: Mapped[str | None] = mapped_column(String(128))

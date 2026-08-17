@@ -244,8 +244,14 @@ merchants（商家）
   │   wait_time, cuisine, platform_rating, source_url,
   │   source_platform, listing_months, created_at, updated_at
 
+users（用户信息）
+  ├─ id (PK), external_id(平台用户ID), nickname(脱敏), avatar,
+  │   user_level(Lv等级),
+  │   profile(JSON 用户画像), abnormal_flags(JSON 异常行为),
+  │   is_fake_account, created_at, updated_at
+
 reviews（评论）
-  ├─ id (PK), merchant_id (FK), user(脱敏), rating, content,
+  ├─ id (PK), merchant_id (FK), user_id (FK → users.id), user(脱敏), rating, content,
   │   images, posted_at, raw(JSON), capture_time, source_url,
   │   is_suspected, credibility_level(HIGH/MEDIUM/LOW),
   │   features(JSON)
@@ -274,6 +280,8 @@ analysis_tasks（分析任务）
 ```
 
 > `reviews.features` 存放评论行为特征（时间、相似度、账号模式等），供评分与可信度模块复用，避免重复计算。
+
+> `users` 为用户信息表，保存用户画像：`profile` 记录平均评分、好评占比、评论长度、评论商家数等统计画像；`abnormal_flags` 记录模板化文案、集中好评、高相似度、新账号、评论时间爆发等异常行为标记。当异常行为命中达到阈值，`is_fake_account=1`，判定该用户为刷评论账号。用户级判定可跨商家聚合（同一账号在多家店集中刷好评），弥补单条评论识别的局限。
 
 ### 4.3 数据流转
 

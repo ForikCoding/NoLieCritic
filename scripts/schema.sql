@@ -46,11 +46,31 @@ CREATE TABLE IF NOT EXISTS merchants (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '商家';
 
 -- ----------------------------------------------------------------------------
--- 2. reviews（评论）
+-- 2. users（用户信息）
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS users (
+  id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+  external_id     VARCHAR(64)     NULL                    COMMENT '平台用户 ID',
+  nickname        VARCHAR(128)    NULL                    COMMENT '昵称（脱敏）',
+  avatar          VARCHAR(512)    NULL                    COMMENT '头像 URL',
+  user_level      INT UNSIGNED    NULL                    COMMENT '用户等级（Lv）',
+  profile         JSON            NULL                    COMMENT '用户画像（平均评分/好评占比/评论长度/评论商家数等）',
+  abnormal_flags  JSON            NULL                    COMMENT '异常行为标记（模板化/集中好评/高相似度/新账号/时间爆发等）',
+  is_fake_account TINYINT(1)      NOT NULL DEFAULT 0      COMMENT '是否刷评论账号（0/1）',
+  created_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  updated_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_users_external_id (external_id),
+  KEY idx_users_fake (is_fake_account)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '用户信息';
+
+-- ----------------------------------------------------------------------------
+-- 3. reviews（评论）
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS reviews (
   id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
   merchant_id       BIGINT UNSIGNED NOT NULL                COMMENT '商家 ID（外键 → merchants.id）',
+  user_id           BIGINT UNSIGNED NULL                    COMMENT '用户 ID（外键 → users.id）',
   external_id       VARCHAR(64)     NULL                    COMMENT '原始评论 ID（抓包数据，用于幂等去重）',
   username          VARCHAR(128)    NULL                    COMMENT '评论者昵称（脱敏，文档字段 user）',
   rating            DECIMAL(2,1)    NULL                    COMMENT '评分（如 4.5）',
@@ -67,13 +87,15 @@ CREATE TABLE IF NOT EXISTS reviews (
   PRIMARY KEY (id),
   UNIQUE KEY uk_reviews_merchant_external (merchant_id, external_id),
   KEY idx_reviews_merchant (merchant_id),
+  KEY idx_reviews_user (user_id),
   KEY idx_reviews_credibility (credibility_level),
   KEY idx_reviews_suspected (is_suspected),
-  CONSTRAINT fk_reviews_merchant FOREIGN KEY (merchant_id) REFERENCES merchants (id) ON DELETE CASCADE
+  CONSTRAINT fk_reviews_merchant FOREIGN KEY (merchant_id) REFERENCES merchants (id) ON DELETE CASCADE,
+  CONSTRAINT fk_reviews_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE SET NULL
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '评论';
 
 -- ----------------------------------------------------------------------------
--- 3. authenticity_scores（真实性评分）
+-- 4. authenticity_scores（真实性评分）
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS authenticity_scores (
   id                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -96,7 +118,7 @@ CREATE TABLE IF NOT EXISTS authenticity_scores (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '真实性评分';
 
 -- ----------------------------------------------------------------------------
--- 4. analysis_reports（分析报告）
+-- 5. analysis_reports（分析报告）
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS analysis_reports (
   id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -117,7 +139,7 @@ CREATE TABLE IF NOT EXISTS analysis_reports (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '分析报告';
 
 -- ----------------------------------------------------------------------------
--- 5. notes（小红书笔记）
+-- 6. notes（小红书笔记）
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS notes (
   id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -139,7 +161,7 @@ CREATE TABLE IF NOT EXISTS notes (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '小红书笔记';
 
 -- ----------------------------------------------------------------------------
--- 6. analysis_tasks（分析任务）
+-- 7. analysis_tasks（分析任务）
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS analysis_tasks (
   id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '主键',

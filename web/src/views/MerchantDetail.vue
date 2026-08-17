@@ -16,13 +16,27 @@
         <div v-if="merchant.address" class="addr">📍 {{ merchant.address }}</div>
       </div>
 
-      <h3 class="review-title">评论（{{ reviews.length }} 条）</h3>
+      <h3 class="review-title">评论（{{ total }} 条）</h3>
       <div v-if="reviews.length === 0" class="empty">暂无评论</div>
       <div v-else class="reviews">
         <div v-for="r in reviews" :key="r.id" class="review">
           <div class="review-head">
+            <img
+              v-if="r.user && r.user.avatar"
+              :src="r.user.avatar"
+              class="avatar"
+              referrerpolicy="no-referrer"
+              loading="lazy"
+            />
             <span class="username">{{ r.username || '匿名用户' }}</span>
+            <span v-if="r.user && r.user.user_level" class="level-tag">Lv{{ r.user.user_level }}</span>
             <span class="rating">⭐ {{ r.rating }}</span>
+            <span v-if="r.user && r.user.is_fake_account" class="fake-tag">
+              🚫 疑似刷评账号
+              <span class="tooltip">
+                评论 {{ r.user.review_count || 0 }} 条 · 好评 {{ ((r.user.positive_ratio || 0) * 100).toFixed(0) }}% · 跨店 {{ r.user.merchant_count || 0 }} 家<template v-if="abnormalLabels(r.user.abnormal_flags)"> · 异常：{{ abnormalLabels(r.user.abnormal_flags) }}</template>
+              </span>
+            </span>
             <span v-if="r.posted_at" class="time">{{ formatDate(r.posted_at) }}</span>
             <span
               v-if="r.credibility_level"
@@ -46,12 +60,15 @@
           </div>
         </div>
       </div>
+      <div v-if="hasMore" class="load-more">
+        <button @click="loadMore">加载更多（{{ reviews.length }} / {{ total }}）</button>
+      </div>
     </template>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { getMerchant, listReviews } from '../api'
 
 const props = defineProps({
@@ -60,7 +77,11 @@ const props = defineProps({
 
 const merchant = ref({})
 const reviews = ref([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = 20
 const loading = ref(true)
+const hasMore = computed(() => reviews.value.length < total.value)
 
 function credLabel(level) {
   return { HIGH: '🟢 高可信', MEDIUM: '🟡 中可信', LOW: '🔴 低可信' }[level] || level
@@ -70,10 +91,40 @@ function formatDate(t) {
   return t ? new Date(t).toLocaleDateString('zh-CN') : ''
 }
 
+const ABNORMAL_LABELS = {
+  concentrated_rating: '集中好评',
+  template_text: '模板化文案',
+  high_self_similarity: '评论高度雷同',
+  new_account: '新账号',
+  cross_merchant_spam: '跨店刷好评',
+  burst_review: '时间爆发',
+}
+
+function abnormalLabels(flags) {
+  if (!flags) return ''
+  return Object.entries(flags)
+    .filter(([, v]) => v)
+    .map(([k]) => ABNORMAL_LABELS[k] || k)
+    .join('、')
+}
+
+async function loadReviews() {
+  const data = await listReviews(props.id, page.value, pageSize)
+  reviews.value = data.items
+  total.value = data.total
+}
+
+async function loadMore() {
+  page.value += 1
+  const data = await listReviews(props.id, page.value, pageSize)
+  reviews.value = [...reviews.value, ...data.items]
+  total.value = data.total
+}
+
 onMounted(async () => {
   try {
     merchant.value = await getMerchant(props.id)
-    reviews.value = await listReviews(props.id)
+    await loadReviews()
   } catch (e) {
     console.error('加载详情失败:', e)
   } finally {
@@ -129,6 +180,21 @@ onMounted(async () => {
   gap: 12px;
 }
 
+.load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.load-more button {
+  padding: 8px 24px;
+  border: 1px solid var(--border);
+  background: #fff;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--text);
+}
+
 .review {
   background: #fff;
   border-radius: 12px;
@@ -146,6 +212,56 @@ onMounted(async () => {
 .username {
   font-weight: 600;
   font-size: 14px;
+}
+
+.level-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: #fff4e6;
+  color: #d97706;
+  font-weight: 600;
+}
+
+.avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.fake-tag {
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: #fdecec;
+  color: #d03050;
+  position: relative;
+  cursor: help;
+}
+
+.fake-tag .tooltip {
+  position: absolute;
+  bottom: 130%;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #333;
+  color: #fff;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.2s;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.fake-tag:hover .tooltip {
+  opacity: 1;
+  visibility: visible;
 }
 
 .time {

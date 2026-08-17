@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session_factory
 from app.generator.note import NoteOptions
-from app.models.models import AnalysisReport, AnalysisTask, Merchant, Note, Review, TaskStatus
+from app.models.models import AnalysisReport, AnalysisTask, Merchant, Note, Review, TaskStatus, User
 from app.schemas.schemas import (
     ApiResponse,
     MerchantOut,
@@ -42,6 +42,36 @@ def get_merchant(merchant_id: int, db: Session = Depends(get_db)):
     if merchant is None:
         raise HTTPException(status_code=404, detail="商家不存在")
     return ApiResponse(data=MerchantOut.model_validate(merchant).model_dump())
+
+
+@router.get("/users", response_model=ApiResponse)
+def list_users(page: int = 1, page_size: int = 20, db: Session = Depends(get_db)):
+    total = db.execute(select(func.count()).select_from(User)).scalar() or 0
+    users = db.execute(
+        select(User).order_by(User.id).offset((page - 1) * page_size).limit(page_size)
+    ).scalars().all()
+    return ApiResponse(
+        data={
+            "items": [
+                {
+                    "id": u.id,
+                    "external_id": u.external_id,
+                    "nickname": u.nickname,
+                    "avatar": u.avatar,
+                    "user_level": u.user_level,
+                    "is_fake_account": u.is_fake_account,
+                    "review_count": (u.profile or {}).get("review_count"),
+                    "positive_ratio": (u.profile or {}).get("positive_ratio"),
+                    "merchant_count": (u.profile or {}).get("merchant_count"),
+                    "abnormal_flags": u.abnormal_flags,
+                }
+                for u in users
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
 
 
 @router.post("/tasks", response_model=ApiResponse)
@@ -94,12 +124,18 @@ def get_report(merchant_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/merchants/{merchant_id}/reviews", response_model=ApiResponse)
-def list_reviews(merchant_id: int, db: Session = Depends(get_db)):
-    reviews = db.execute(
-        select(Review)
+def list_reviews(merchant_id: int, page: int = 1, page_size: int = 20, db: Session = Depends(get_db)):
+    total = db.execute(
+        select(func.count()).select_from(Review).where(Review.merchant_id == merchant_id)
+    ).scalar() or 0
+    rows = db.execute(
+        select(Review, User)
+        .outerjoin(User, Review.user_id == User.id)
         .where(Review.merchant_id == merchant_id)
         .order_by(Review.id)
-    ).scalars().all()
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
     return ApiResponse(
         data={
             "items": [
@@ -107,6 +143,15 @@ def list_reviews(merchant_id: int, db: Session = Depends(get_db)):
                     "id": r.id,
                     "external_id": r.external_id,
                     "username": r.username,
+                    "user": {
+                        "avatar": u.avatar,
+                        "user_level": u.user_level,
+                        "is_fake_account": u.is_fake_account,
+                        "review_count": (u.profile or {}).get("review_count"),
+                        "positive_ratio": (u.profile or {}).get("positive_ratio"),
+                        "merchant_count": (u.profile or {}).get("merchant_count"),
+                        "abnormal_flags": u.abnormal_flags,
+                    } if u else None,
                     "rating": float(r.rating) if r.rating is not None else None,
                     "content": r.content,
                     "images": r.images,
@@ -114,8 +159,11 @@ def list_reviews(merchant_id: int, db: Session = Depends(get_db)):
                     "is_suspected": r.is_suspected,
                     "credibility_level": r.credibility_level.value if r.credibility_level else None,
                 }
-                for r in reviews
-            ]
+                for r, u in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
         }
     )
 

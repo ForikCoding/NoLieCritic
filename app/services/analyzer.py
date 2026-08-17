@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.engine import credibility, fake_detection, scoring, sentiment, summary
-from app.models.models import AnalysisReport, AnalysisTask, Merchant, Review, TaskStatus
+from app.models.models import AnalysisReport, AnalysisTask, Merchant, Review, TaskStatus, User
 
 
 def run_analysis(
@@ -19,11 +19,12 @@ def run_analysis(
     """执行完整分析流程，返回报告（调用方负责 commit）。
 
     编排顺序：
-      ① detect_fake    标记 is_suspected / features
-      ② label_all      标注 credibility_level（供笔记引用筛选）
-      ③ score_merchant 计算 6 维真实性评分
-      ④ analyze_sentiment（仅真实评论）
-      ⑤ build_report   组装分析报告
+      ① 用户级识别 detect_fake_users（刷评论账号标记）
+      ② 单条评论识别 detect_fake（8 特征 + 规则打分 + 用户反哺）
+      ③ 可信度标识 label_all
+      ④ 真实性评分 score_merchant（6 维加权）
+      ⑤ 语义分析 analyze_sentiment（仅真实评论）
+      ⑥ 组装报告 build_report
     """
     merchant = session.get(Merchant, merchant_id)
     if merchant is None:
@@ -37,7 +38,27 @@ def run_analysis(
         task.status = TaskStatus.ANALYZING
         task.progress = 10
 
-    fake_detection.detect_fake(reviews)
+    # ① 该商家的用户 + 它们的所有评论（跨商家聚合，供用户级识别）
+    user_ids = {r.user_id for r in reviews if r.user_id}
+    users: list[User] = []
+    reviews_by_user: dict[int, list[Review]] = {}
+    if user_ids:
+        users = session.execute(
+            select(User).where(User.id.in_(user_ids))
+        ).scalars().all()
+        all_user_reviews = session.execute(
+            select(Review).where(Review.user_id.in_(user_ids))
+        ).scalars().all()
+        for r in all_user_reviews:
+            reviews_by_user.setdefault(r.user_id, []).append(r)
+
+    # ② 用户级识别（刷评论账号标记）
+    fake_detection.detect_fake_users(users, reviews_by_user)
+
+    # ③ 单条评论识别（带 fake_user_ids 反哺）
+    fake_user_ids = {u.id for u in users if u.is_fake_account}
+    fake_detection.detect_fake(reviews, fake_user_ids=fake_user_ids)
+
     credibility.label_all(reviews)
 
     score = scoring.score_merchant(merchant, reviews)
