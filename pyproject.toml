@@ -10,7 +10,7 @@ dependencies = [
     "pymysql>=1.1",
     "pydantic>=2.6",
     "pydantic-settings>=2.2",
-    "openai>=1.30",
+    # LLM 走本地 Ollama（urllib 调用 /api/chat，无需 API key 与额外依赖）
     "cachetools>=5.3",
 ]
 

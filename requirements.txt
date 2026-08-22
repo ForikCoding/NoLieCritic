@@ -13,8 +13,7 @@ pymysql>=1.1
 pydantic>=2.6
 pydantic-settings>=2.2
 
-# LLM (OpenAI)
-openai>=1.30
+# LLM (local Ollama, no API key required)
 
 # In-process cache
 cachetools>=5.3

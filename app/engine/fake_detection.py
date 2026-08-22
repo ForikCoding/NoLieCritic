@@ -29,7 +29,7 @@ _DISH_WORDS = (
 # ---------------------------------------------------------------------------
 
 def _ngram_jaccard(a: str, b: str, n: int = 3) -> float:
-    """字符 n-gram Jaccard 相似度（0~1）。"""
+    """字符 n-gram Jaccard 相似度（0~1），用于小批量（用户自相似度）。"""
     if not a or not b or len(a) < n or len(b) < n:
         return 0.0
     sa = {a[i:i + n] for i in range(len(a) - n + 1)}
@@ -37,6 +37,22 @@ def _ngram_jaccard(a: str, b: str, n: int = 3) -> float:
     if not sa or not sb:
         return 0.0
     return len(sa & sb) / len(sa | sb)
+
+
+def _ngram_sets(content: str, n: int = 3) -> frozenset:
+    """预计算字符 n-gram 集合（frozenset，供批量相似度复用）。"""
+    if len(content) < n:
+        return frozenset()
+    return frozenset(content[i:i + n] for i in range(len(content) - n + 1))
+
+
+def _jaccard(sa: frozenset, sb: frozenset) -> float:
+    """预计算集合的 Jaccard 相似度（只算交集，避免构造并集）。"""
+    if not sa or not sb:
+        return 0.0
+    inter = len(sa & sb)
+    union = len(sa) + len(sb) - inter
+    return inter / union if union else 0.0
 
 
 def _template_match(content: str | None) -> bool:
@@ -62,32 +78,44 @@ def _specific_terms(content: str | None) -> int:
     return count
 
 
-def _text_similarity(review: Review, reviews: list[Review], n: int = 3) -> float:
-    """与同店其他评论的最大相似度（长度相近 ±30% 才比较，降低 O(n²) 开销）。"""
-    content = review.content or ""
-    if len(content) < n:
+def _text_similarity(
+    review: Review,
+    reviews: list[Review],
+    ngram_map: dict[int, frozenset],
+) -> float:
+    """与同店其他评论的最大相似度（用预计算 n-gram 集合，长度相近 ±30% 才比较）。"""
+    sa = ngram_map.get(review.id, frozenset())
+    if not sa:
         return 0.0
+    content_len = len(review.content or "")
     max_sim = 0.0
     for other in reviews:
         if other is review:
             continue
-        oc = other.content or ""
-        if not oc:
+        oc_len = len(other.content or "")
+        if abs(content_len - oc_len) / max(content_len, 1) > 0.3:
             continue
-        if abs(len(content) - len(oc)) / max(len(content), 1) > 0.3:
+        sb = ngram_map.get(other.id, frozenset())
+        if not sb:
             continue
-        sim = _ngram_jaccard(content, oc, n)
+        sim = _jaccard(sa, sb)
         if sim > max_sim:
             max_sim = sim
     return max_sim
 
 
-def build_features(review: Review, reviews: list[Review]) -> dict:
+def build_features(
+    review: Review,
+    reviews: list[Review],
+    ngram_map: dict[int, frozenset] | None = None,
+) -> dict:
     """提取单条评论特征，返回 features 字典。"""
+    if ngram_map is None:
+        ngram_map = {r.id: _ngram_sets(r.content or "") for r in reviews}
     content = review.content or ""
     rating = float(review.rating) if review.rating is not None else None
     return {
-        "text_similarity": round(_text_similarity(review, reviews), 4),
+        "text_similarity": round(_text_similarity(review, reviews, ngram_map), 4),
         "template_match": _template_match(content),
         "specific_terms": _specific_terms(content),
         "content_length": len(content),
@@ -137,9 +165,12 @@ def detect_fake(
     ratings = [float(r.rating) for r in reviews if r.rating is not None]
     avg_rating = sum(ratings) / len(ratings) if ratings else 0.0
 
+    # 预计算所有评论的 n-gram 集合（一次），避免两两比较时重复构造
+    ngram_map = {r.id: _ngram_sets(r.content or "") for r in reviews}
+
     count = 0
     for review in reviews:
-        features = build_features(review, reviews)
+        features = build_features(review, reviews, ngram_map)
         review.features = features
 
         score = rule_score(features, avg_rating)
@@ -174,7 +205,7 @@ def _template_ratio(reviews: list[Review]) -> float:
     return sum(1 for r in reviews if _template_match(r.content)) / len(reviews)
 
 
-def _detect_abnormal(profile: dict) -> dict:
+def _detect_abnormal(profile: dict, user_level: int | None = None) -> dict:
     """根据用户画像判定异常行为标记。"""
     review_count = profile.get("review_count", 0)
     positive_ratio = profile.get("positive_ratio", 0.0)
@@ -183,7 +214,8 @@ def _detect_abnormal(profile: dict) -> dict:
         "concentrated_rating": positive_ratio >= 0.9 and review_count >= 5,
         "template_text": profile.get("template_ratio", 0.0) >= 0.5,
         "high_self_similarity": profile.get("max_self_similarity", 0.0) >= 0.7,
-        "new_account": review_count < 3,
+        # 新账号：用平台等级判定（Lv1 是新账号）；等级缺失时不判定（保守，避免误判）
+        "new_account": user_level is not None and user_level <= 1,
         "cross_merchant_spam": merchant_count >= 3 and positive_ratio >= 0.9,
         "burst_review": False,  # 暂禁用（时间数据不可靠）
     }
@@ -204,7 +236,7 @@ def detect_fake_users(
         profile["template_ratio"] = round(_template_ratio(user_reviews), 4)
         user.profile = profile
 
-        flags = _detect_abnormal(profile)
+        flags = _detect_abnormal(profile, user.user_level)
         user.abnormal_flags = flags
         user.is_fake_account = sum(1 for v in flags.values() if v) >= 2
         count += int(user.is_fake_account)

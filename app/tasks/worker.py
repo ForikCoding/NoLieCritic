@@ -12,8 +12,13 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.db import get_session_factory
+from app.core.logging import get_logger
 from app.models.models import AnalysisTask, TaskStatus
-from app.services.analyzer import run_analysis
+from app.generator.note import NoteOptions
+from app.services.analyzer import analyze_llm, run_analysis
+from app.services.note_service import create_note
+
+logger = get_logger("worker")
 
 
 def _claim_task(session: Session) -> AnalysisTask | None:
@@ -28,7 +33,10 @@ def _claim_task(session: Session) -> AnalysisTask | None:
 
     if task is not None:
         task.status = TaskStatus.ANALYZING
+        task.heartbeat = datetime.now()
         session.commit()
+        logger.info(f"认领任务 task_id={task.id} merchant_id={task.merchant_id} "
+                    f"report_id={task.report_id} note_type={task.note_type}")
     return task
 
 
@@ -36,13 +44,27 @@ def _run_one(task_id: int) -> None:
     factory = get_session_factory()
     with factory() as session:
         task = session.get(AnalysisTask, task_id)
+        started = datetime.now()
         try:
-            run_analysis(session, task.merchant_id, task)
-            # TODO: 默认生成一篇笔记（可选，或由前端显式触发）
+            if task.report_id and task.note_type:
+                # 笔记生成任务（前端触发）：LLM 生成小红书笔记
+                task.status = TaskStatus.GENERATING
+                task.progress = 30
+                task.heartbeat = datetime.now()
+                session.commit()
+                create_note(session, task.report_id, NoteOptions(note_type=task.note_type))
+                task.progress = 95
+            elif task.report_id:
+                # LLM 分析任务（前端触发）：语义分析 + 共识提炼，回填报告
+                analyze_llm(session, task.report_id, task)
+            else:
+                # 规则分析任务：虚假识别 / 可信度 / 评分 / 报告骨架
+                run_analysis(session, task.merchant_id, task)
             task.status = TaskStatus.SUCCESS
             task.progress = 100
             task.finished_at = datetime.now()
             session.commit()
+            logger.info(f"任务完成 task_id={task_id} 耗时={(datetime.now()-started).total_seconds():.1f}s")
         except Exception as exc:  # noqa: BLE001
             session.rollback()
             task = session.get(AnalysisTask, task_id)
@@ -50,6 +72,7 @@ def _run_one(task_id: int) -> None:
             task.error = str(exc)
             task.finished_at = datetime.now()
             session.commit()
+            logger.error(f"任务失败 task_id={task_id} 耗时={(datetime.now()-started).total_seconds():.1f}s 错误={exc}", exc_info=True)
 
 
 def run_forever() -> None:

@@ -28,7 +28,7 @@
 | 可信度标识 | 单条评论 🟢高/🟡中/🔴低 三档分级 |
 | 提及率 | 某关键词/维度在真实评论中的占比 |
 | 共识 | 好评共识 / 负面共识 / 争议点 |
-| LLM | Claude（Anthropic API），负责语义分析与文案生成 |
+| LLM | 本地 Ollama 小模型（如 qwen2.5:7b），负责语义分析与文案生成 |
 
 ### 1.4 参考
 
@@ -62,7 +62,7 @@
 
 ### 2.3 技术栈
 
-Python 3.11+ / FastAPI / SQLAlchemy / MySQL 9.1.0 / Claude（Anthropic API）/ mitmproxy / 进程内缓存（cachetools）/ Docker Compose。
+Python 3.11+ / FastAPI / SQLAlchemy / MySQL 9.1.0 / Ollama（本地 qwen2.5:7b）/ mitmproxy / 进程内缓存（cachetools）/ Docker Compose。
 
 ---
 
@@ -343,7 +343,7 @@ is_suspected = final_score >= threshold
 | `concentrated_rating` | `positive_ratio ≥ 0.9` 且 `review_count ≥ 5`（几乎全好评） |
 | `template_text` | 该用户命中模板句式的评论占比 ≥ 0.5 |
 | `high_self_similarity` | `max_self_similarity ≥ 0.7`（自己评论高度雷同） |
-| `new_account` | `user_level` 低 或 `review_count` 少（新账号/低活跃） |
+| `new_account` | `user_level` ≤ 1（Lv1 是新账号；等级缺失时不判定，保守避免误判） |
 | `cross_merchant_spam` | `merchant_count ≥ 3` 且 `positive_ratio ≥ 0.9`（跨店集中刷好评） |
 | `burst_review` | 评论时间集中爆发（**暂禁用**，依赖不可靠的时间数据） |
 
@@ -435,7 +435,7 @@ behavior = 100 - (avg_text_similarity × 60 + avg_time_burst × 40)
 **维度 2：评论内容质量（25%）**
 
 ```
-quality = avg(specific_terms × 20 + has_image × 20 + min(content_length/100, 1) × 60)
+quality = avg(specific_terms × 5 + has_image × 20 + min(content_length/100, 1) × 60)
 ```
 
 只统计 `real`（非疑似虚假）评论，避免刷评拉低质量分。三项满分 20/20/60，合计 100。
@@ -481,7 +481,7 @@ def score_merchant(merchant, reviews) -> AuthenticityScore:
     pos  = [r for r in real if (r.rating or 0) >= 4]
 
     behavior = 100 - clamp(avg_similarity(reviews) * 60 + time_burst(reviews) * 40)
-    quality  = avg(r.features["specific_terms"] * 20
+    quality  = avg(r.features["specific_terms"] * 5
                    + (1 if r.features["has_image"] else 0) * 20
                    + min(r.features["content_length"] / 100, 1) * 60 for r in real)
     time_dist = 100 - time_burst(pos) * 100
@@ -531,7 +531,7 @@ PRD 规则：评分 < 60 → 提示「评论可信度较低，建议谨慎推荐
 
 #### 3.4.1 职责
 
-对真实评论做口味/环境/服务/性价比四维情感标注与关键词抽取，统计提及率。调用 Claude 结构化输出。
+对真实评论做口味/环境/服务/性价比四维情感标注与关键词抽取，统计提及率。调用本地 Ollama 小模型结构化输出。
 
 #### 3.4.2 输入输出
 
@@ -664,22 +664,35 @@ def label(r) -> str:
 2. 禁止编造报告中不存在的评论原文、菜品、价格、地址。
 3. 每个数据点附带统计口径（如「847 条评论中提及率 78%」）。
 
+【笔记语气】{note_hint}
 【风格】{style}　【篇幅】{length}
+
+【输出要求】极其精炼，总输出 150 字以内：
+- title：15 字内爆款标题（带 emoji）
+- titles_alt：仅 1 个备选
+- body：50-80 字正文（简短口语化，引用评分/提及率等真实数据，结尾互动）
+- hashtags：3-5 个
 
 【分析报告】
 {report_json}
 
-输出 JSON：
+输出 JSON（不要输出其他内容）：
 {
   "title": "",
   "titles_alt": [],
-  "cover_suggestion": {},
-  "pages": [{"page":1,"type":"cover","content":{}}, ...],
   "body": "",
-  "hashtags": [],
-  "publish_suggestion": {}
+  "hashtags": []
 }
 ```
+
+#### 3.7.5 生成策略与性能约束
+
+- **LLM 只生成文案**（标题/正文/标签）；**4 页分页由规则组装**（`_build_pages`，数据全部来自报告/评分，保证可追溯 + 减少本地模型负担）。
+- **封面页**（第 1 页）含：标题、💡一句话结论、📊数据卡（评分/样本量/剔除数/评分拆解）、分维度口碑（口味/环境/服务/性价比提及率+关键词）、👎负面共识、⚠️争议点——全部来自报告数据。
+- **热力图**（第 2 页）：关键词 + 提及率（`{word, mention_rate}`），由 `_word_rates` 规则统计（非 LLM 估算）。
+- 封面建议/发布建议用规则默认值（基于标题与商家信息），不占 LLM 输出。
+- **本地模型性能约束**：qwen2.5:7b CPU 约 3-4 token/秒，限制 `num_predict=280`、正文 50-80 字，单次生成 ~60-120s。
+- 笔记生成走**异步任务**（worker 后台执行），前端轮询进度，不阻塞请求。
 
 ---
 
@@ -699,34 +712,52 @@ PENDING → ANALYZING → GENERATING → SUCCESS
 - 阶段推进幂等：分析完成写 `analysis_reports` 后再更新状态，任务重试时先查已存在的报告/评分，避免重复生成。
 - 进度字段 `progress` 0→100，前端轮询或 SSE 读取。
 
-#### 3.8.3 编排伪代码
+#### 3.8.2.1 心跳机制（区分「任务执行中」与「任务中断」）
 
-```python
-def run_task(task_id):
-    task = claim_task(task_id)                       # FOR UPDATE SKIP LOCKED
-    merchant_id = task.merchant_id
-    reviews = load_reviews(merchant_id)
+本地模型推理慢（数十秒~2 分钟），前端**一直等待**（不超时结束）。为区分「模型正在跑（正常等待）」与「worker 挂了/任务中断（还在傻等）」，采用**心跳机制**：
 
-    set_status(task, "ANALYZING", progress=10)
-    detect_fake(reviews)                             # 3.2
-    score = score_merchant(merchant, reviews)        # 3.3
-    sentiment = analyze_sentiment(reviews)           # 3.4
-    report = build_report(merchant, score, sentiment)  # 3.5
-    save(report)
+- `analysis_tasks.heartbeat`：worker 处理任务时定期更新（认领任务、analyze_llm 各阶段 30%/70%/95%、笔记生成阶段）。
+- 前端轮询 `GET /tasks/{id}` 拿到 `heartbeat`，对比 `now - heartbeat`：
+  - **< 5 分钟**：任务活跃，正常显示进度与阶段文本。
+  - **≥ 5 分钟**：心跳超时，提示「⚠️ 任务长时间无心跳，worker 可能未运行」，但**继续等待**（模型可能仍在跑）。
+- 网络错误不中断轮询，提示重试。
+- 前端用 `status` 判断完成（SUCCESS/FAILED）才结束轮询。
 
-    set_status(task, "GENERATING", progress=70)
-    note = generate_note(report, default_opts)       # 3.7
-    save(note)
+**心跳阈值**：5 分钟（覆盖单次 LLM 调用最长 ~2 分钟 + 余量）。
 
-    set_status(task, "SUCCESS", progress=100)
-```
+#### 3.8.2.2 LLM 分析由前端触发（本地模型）
+
+本地 Ollama 模型推理慢（CPU 上数十秒），因此 **LLM 调用（语义分析 3.4 / 共识提炼 3.5）不由分析流程触发，由前端页面显式触发**：
+
+- `run_analysis`（分析任务流程）**只做规则部分**：虚假识别 / 可信度 / 评分 / 创建报告骨架（LLM 字段留空）。
+- **前端触发** `POST /api/v1/reports/{report_id}/analyze` → 创建 `analysis_tasks`（带 `report_id`），**立即返回 task_id**（异步）。
+- worker 后台执行 `analyze_llm()`（语义分析 + 共识提炼），回填报告；前端轮询 `GET /tasks/{task_id}` 获取进度。
+- `analysis_tasks.report_id` 区分任务类型：**非空 = LLM 分析任务**（执行 `analyze_llm`），**空 = 规则分析任务**（执行 `run_analysis`）。
+- LLM 结果随报告存入 `analysis_reports`（dimensions / keywords / consensus / top_dishes）。
+- 笔记生成（3.7）也由前端触发，结果存 `notes`。
+- 幂等：`run_analysis` 开头查该商家是否已有报告，已有则直接返回，不重复分析。
+
+**流程分工**：
+
+| 动作 | 触发方 | 执行 | 是否阻塞前端 |
+| --- | --- | --- | --- |
+| 规则分析 | `POST /tasks` → worker | 虚假识别 / 可信度 / 评分 / 报告骨架 | 异步，前端轮询 |
+| LLM 语义分析 | `POST /reports/{id}/analyze` → worker | 四维语义 + 共识提炼 → 回填报告 | 异步，前端轮询 |
+| 笔记生成 | `POST /notes` → worker | LLM 生成文案 + 规则组装分页 → 存 notes | 异步，前端轮询 |
+
+任务类型由 `analysis_tasks` 字段区分：
+- `report_id` 为空 → 规则分析（`run_analysis`）
+- `report_id` 非空 + `note_type` 为空 → LLM 语义分析（`analyze_llm`）
+- `report_id` 非空 + `note_type` 非空 → 笔记生成（`create_note`）
 
 ---
 
 ### 3.9 Web 应用模块（api / web）
 
 - 单页工具：商家列表 → 选择商家触发分析 → 查看报告 → 生成笔记 → 复制。
-- 前端调用第 5 章 API；任务进度轮询 `GET /tasks/{id}`（间隔 2s，或 SSE）。
+- **商家详情页**提供：🚀 触发分析、🤖 AI 语义分析、📝 生成笔记（含类型选择：种草/避雷/中立）、📋 复制笔记。
+- 任务进度轮询 `GET /tasks/{id}`（间隔 2s）：AI 分析 / 笔记生成均异步，显示进度条与阶段文本；通过 `heartbeat` 判断任务活跃性（正常执行 vs 可能中断，见 3.8.2.1）。
+- 笔记展示：标题、正文、话题标签、4 页分页 JSON，一键复制到剪贴板。
 
 ---
 
@@ -743,7 +774,7 @@ def run_task(task_id):
 | authenticity_scores | merchant_id, total_score, dim_behavior, dim_content_quality, dim_time_distribution, dim_ratio, dim_repurchase, dim_listing_months, weights, analyzed_count, filtered_count, conclusion | PK id；idx(merchant_id) |
 | analysis_reports | merchant_id, score_id, dimensions, positive_consensus, negative_consensus, controversy, keywords, top_dishes | PK id；idx(merchant_id)(score_id) |
 | notes | report_id, note_type, style, length, title, titles_alt, cover_suggestion, pages, body, hashtags, publish_suggestion | PK id；idx(report_id) |
-| analysis_tasks | merchant_id, status, progress, error, created_at, finished_at | PK id；idx(merchant_id)(status) |
+| analysis_tasks | merchant_id, report_id, note_type, status, progress, error, heartbeat, created_at, finished_at | PK id；idx(merchant_id)(status) |
 
 ### 4.2 JSON 字段结构
 
@@ -767,14 +798,22 @@ def run_task(task_id):
 ```json
 [
   {"page":1,"type":"cover",
-   "content":{"title":"","conclusion":"","score_card":{"score":92,"analyzed":847,"filtered":231,"breakdown":{}}}},
+   "content":{
+     "title":"","conclusion":"","conclusion_text":"💡一句话结论",
+     "score_card":{"score":92,"analyzed":847,"filtered":231,"breakdown":[{"name":"","weight":0,"score":0}]},
+     "dimensions":[{"key":"taste","label":"口味","emoji":"🍜","mention_rate":0.78,"keywords":["红烧肉"]}],
+     "negative_consensus":[],"controversy":[]
+   }},
   {"page":2,"type":"heatmap",
-   "content":{"taste":{"红烧肉":0.78}, "environment":{}, "service":{}, "dish":{}}},
+   "content":{"taste":[{"word":"红烧肉","mention_rate":0.78}],"environment":[],"service":[],"dish":[]}},
   {"page":3,"type":"merchant",
    "content":{"name":"","business_area":"","address":"","avg_price":0,"wait_time":""}},
-  {"page":4,"type":"top_dishes","content":[]}
+  {"page":4,"type":"top_dishes","content":[{"name":"","praise":"","mention_rate":0}]}
 ]
 ```
+
+> 第 1 页封面含：标题、一句话结论、数据卡（评分/样本量/剔除数/评分拆解）、分维度口碑（口味/环境/服务/性价比提及率）、负面共识、争议点。
+> 第 2 页热力图：关键词 + 提及率（由 `_word_rates` 规则统计，非 LLM 估算）。
 
 ### 4.3 ER 关系
 
@@ -807,6 +846,32 @@ merchants 1 ── n analysis_tasks
   "avg_price":85,"cuisine":"湘菜","platform_rating":4.8,"listing_months":36} ] }
 ```
 
+#### ①-2 GET /api/v1/users
+
+查询用户列表（分页，含用户画像与刷评账号标记）。
+
+```
+入参: page=1, page_size=20
+响应 data:
+{ "items": [ {"id":1,"external_id":"...","nickname":"×××","avatar":"...","user_level":7,
+   "is_fake_account":false,"review_count":18,"positive_ratio":1.0,"merchant_count":1,
+   "abnormal_flags":{...}} ],
+  "total": 2130, "page": 1, "page_size": 20 }
+```
+
+#### ①-3 GET /api/v1/merchants/{id}/reviews
+
+查询商家评论（分页，评论关联用户信息）。
+
+```
+入参: page=1, page_size=20
+响应 data:
+{ "items": [ {"id":1,"username":"×××","rating":4.5,"content":"...","images":[...],
+   "user":{"avatar":"...","user_level":7,"is_fake_account":false,"review_count":18},
+   "is_suspected":false,"credibility_level":"HIGH"} ],
+  "total": 1400, "page": 1, "page_size": 20 }
+```
+
 #### ② POST /api/v1/tasks
 
 对已入库商家创建分析任务。
@@ -818,10 +883,10 @@ merchants 1 ── n analysis_tasks
 
 #### ③ GET /api/v1/tasks/{task_id}
 
-查询任务状态。
+查询任务状态（含心跳，前端据此判断任务活跃性）。
 
 ```
-响应 data: { "status": "SUCCESS", "progress": 100, "report_id": 456, "error": null }
+响应 data: { "status": "ANALYZING", "progress": 30, "report_id": null, "error": null, "heartbeat": "2026-08-22T10:00:00" }
 ```
 
 #### ④ GET /api/v1/merchants/{id}/report
@@ -834,25 +899,35 @@ merchants 1 ── n analysis_tasks
 
 ```
 请求: { "report_id": 456, "note_type": "种草", "style": "口语化", "length": "长篇" }
-响应 data: { "note_id": 789 }
+响应 data: { "task_id": 789 }（异步任务，前端轮询 GET /tasks/{id}）
 ```
 
-#### ⑥ GET /api/v1/notes/{note_id}
+#### ⑥ GET /api/v1/reports/{report_id}/notes
 
-获取笔记完整内容（标题/正文/分页/标签）。
+获取报告最新生成的笔记。
+
+```
+响应 data: { "note_id": 789, "title": "...", "body": "...", "pages": [...], "hashtags": [...] }
+```
 
 ### 5.3 错误码
 
-| code | 含义 |
-| --- | --- |
-| 0 | 成功 |
-| 40001 | 参数错误 |
-| 40401 | 商家不存在 |
-| 40402 | 报告/笔记不存在 |
-| 40901 | 任务已存在/进行中 |
-| 50001 | 分析失败 |
-| 50002 | 生成失败 |
-| 42901 | 限流 |
+| code | 含义 | HTTP 状态 |
+| --- | --- | --- |
+| 0 | 成功 | 200 |
+| 40001 | 参数错误 | 400 |
+| 40401 | 商家不存在 | 404 |
+| 40402 | 报告/笔记/任务不存在 | 404 |
+| 40901 | 任务已存在/进行中 | 409 |
+| 50001 | 分析失败 | 500 |
+| 50002 | 生成失败 | 500 |
+| 42901 | 限流 | 429 |
+
+**实现**（`app/core/errors.py` + `app/main.py` 异常处理器）：
+- 业务异常用 `BusinessError(code, message)` 抛出，异常处理器统一返回 `{ code, message, data }`。
+- HTTPException / 参数校验错误（RequestValidationError）也归一为同一响应结构。
+- 错误码 → HTTP 状态码映射见 `ERROR_HTTP_STATUS`。
+- `POST /tasks` 检查同商家是否已有 PENDING/ANALYZING 任务，有则返回 40901（防重复提交）。
 
 ### 5.4 模块间内部接口
 
@@ -865,7 +940,7 @@ merchants 1 ── n analysis_tasks
 | `analyze_sentiment(reviews) -> dimensions` | sentiment | LLM 结构化输出 |
 | `build_report(merchant, score, dims) -> report` | summary | 组装报告 |
 | `label(r) -> HIGH/MEDIUM/LOW` | credibility | 可信度分级 |
-| `generate_note(report, opts) -> note` | generator | 生成笔记 |
+| `generate_note(report, score, merchant, opts) -> note` | generator | LLM 文案 + 规则分页 |
 
 ---
 
@@ -950,7 +1025,7 @@ Web ──POST /notes {report_id, type, style, length}──▶ API
 | 评论缺 external_id | 跳过入库，debug 日志 |
 | LLM 调用超时/失败 | 重试 2 次，仍失败任务置 FAILED，error 落库 |
 | 任务重复消费 | `FOR UPDATE SKIP LOCKED` + 状态机幂等 |
-| 数据库写入冲突 | `ON DUPLICATE KEY UPDATE` 覆盖 |
+| 数据库写入冲突 | `INSERT ... ON DUPLICATE KEY UPDATE` 覆盖更新（`insert_reviews` 用 MySQL 方言实现，唯一索引 `uk_reviews_merchant_external` 触发时覆盖而非报错） |
 
 ### 8.2 日志
 
@@ -964,16 +1039,16 @@ Web ──POST /notes {report_id, type, style, length}──▶ API
 
 | 配置项 | 说明 | 默认值 |
 | --- | --- | --- |
-| DB_URL | MySQL 连接串 | — |
-| ANTHROPIC_API_KEY | Claude 密钥 | — |
-| ANTHROPIC_MODEL | 模型 ID | 最新 Claude |
+| DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME | MySQL 连接（database.ini） | 127.0.0.1:3306 |
+| OLLAMA_BASE_URL | Ollama 本地地址 | http://127.0.0.1:11434 |
+| OLLAMA_MODEL | 本地模型 ID | qwen2.5:7b |
 | SCORE_WEIGHTS | 6 维权重 JSON | 见 4.2 |
 | SUSPECT_THRESHOLD | 虚假判定阈值 | 0.5 |
 | WORKER_POLL_INTERVAL | 任务轮询间隔 | 2s |
-| LLM_TIMEOUT | LLM 超时 | 60s |
+| LLM_TIMEOUT | LLM 超时（本地模型较慢） | 180s |
 | LLM_MAX_RETRIES | LLM 重试次数 | 2 |
 
-敏感配置（密钥、DB 密码）走环境变量，不落库不提交。
+敏感配置（DB 密码）走 database.ini（不提交）；模型配置走 .env（不提交）。
 
 ---
 

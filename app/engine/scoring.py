@@ -34,9 +34,9 @@ def score_merchant(merchant: Merchant, reviews: list[Review]) -> AuthenticitySco
     # 1. 评论者行为异常度（越高越正常）
     behavior = _clamp(100 - (_avg(similarities) * 60 + _avg(bursts) * 40))
 
-    # 2. 评论内容质量
+    # 2. 评论内容质量（specific_terms 0-4 归一化到 0-20，has_image 0-20，长度 0-60，合计 0-100）
     quality = _avg([
-        float((r.features or {}).get("specific_terms", 0)) * 20
+        float((r.features or {}).get("specific_terms", 0)) * 5
         + (20 if (r.features or {}).get("has_image") else 0)
         + _clamp((r.features or {}).get("content_length", 0) / 100) * 60
         for r in real
@@ -57,7 +57,7 @@ def score_merchant(merchant: Merchant, reviews: list[Review]) -> AuthenticitySco
     listing = _clamp((merchant.listing_months or 0) / 36 * 100)
 
     w = settings.score_weights
-    total = (
+    total = _clamp(
         w["behavior"] * behavior
         + w["content_quality"] * quality
         + w["time_distribution"] * time_dist

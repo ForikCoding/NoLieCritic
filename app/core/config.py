@@ -35,11 +35,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
     )
 
-    # ---------- 模型（OpenAI），从 .env 读取 ----------
-    openai_api_key: str = ""
-    openai_model: str = "gpt-4o"  # TODO: 确认实际可用模型 ID
-    openai_base_url: str = ""     # 可选，自定义 base_url（如代理/兼容服务），默认官方
-    llm_timeout: float = 60.0
+    # ---------- 模型（本地 Ollama 小模型），从 .env 读取 ----------
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5:7b"  # 中文小模型，可换 qwen2.5:3b 等
+    llm_timeout: float = 180.0         # 本地模型推理较慢，超时调大
     llm_max_retries: int = 2
 
     # ---------- 分析 / 任务参数（可选，可在 .env 覆盖） ----------

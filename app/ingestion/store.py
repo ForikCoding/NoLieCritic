@@ -12,7 +12,10 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.logging import get_logger
 from app.models.models import Merchant, Review, User
+
+logger = get_logger("ingestion")
 
 
 def _parse_posted_at(time_str: str | None) -> datetime | None:
@@ -111,8 +114,11 @@ class ReviewStore:
             return merchant.id
 
     def _upsert_user(self, session: Session, item: RawReview, merchant_id: int) -> int | None:
-        """用户信息 upsert + 画像增量更新，返回 user.id（无 user_id 时返回 None）。"""
-        if not item.user_id:
+        """用户信息 upsert + 画像增量更新，返回 user.id（无 user_id 时返回 None）。
+
+        匿名用户（userId = -1 或 0）不入库，避免多条匿名评论错误聚合成一个用户。
+        """
+        if not item.user_id or item.user_id in ("-1", "0"):
             return None
         user = session.execute(
             select(User).where(User.external_id == item.user_id)
@@ -155,30 +161,45 @@ class ReviewStore:
     def insert_reviews(self, merchant_id: int, items: list[RawReview]) -> int:
         """批量写入评论，返回新增条数。
 
-        TODO: 用 `INSERT ... ON DUPLICATE KEY UPDATE`（幂等去重），
-              当前骨架为直接 add，重复抓取会触发唯一索引冲突。
+        用 `INSERT ... ON DUPLICATE KEY UPDATE` 幂等去重（唯一索引
+        uk_reviews_merchant_external）：重复抓取的评论覆盖更新而非报错。
         """
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
         count = 0
         with self._session_factory() as session:
             for item in items:
                 if not item.external_id:
                     continue
                 user_id = self._upsert_user(session, item, merchant_id)
-                session.add(
-                    Review(
-                        merchant_id=merchant_id,
-                        user_id=user_id,
-                        external_id=item.external_id,
-                        username=item.username,
-                        rating=item.rating,
-                        content=item.content,
-                        images=item.images,
-                        posted_at=_parse_posted_at(item.posted_at),
-                        source_url=item.source_url,
-                        raw=item.raw,
-                        capture_time=datetime.now(),
-                    )
+                now = datetime.now()
+                stmt = mysql_insert(Review).values(
+                    merchant_id=merchant_id,
+                    user_id=user_id,
+                    external_id=item.external_id,
+                    username=item.username,
+                    rating=item.rating,
+                    content=item.content,
+                    images=item.images,
+                    posted_at=_parse_posted_at(item.posted_at),
+                    source_url=item.source_url,
+                    raw=item.raw,
+                    capture_time=now,
                 )
+                # 唯一键冲突时覆盖更新（幂等去重）
+                stmt = stmt.on_duplicate_key_update(
+                    username=stmt.inserted.username,
+                    rating=stmt.inserted.rating,
+                    content=stmt.inserted.content,
+                    images=stmt.inserted.images,
+                    posted_at=stmt.inserted.posted_at,
+                    source_url=stmt.inserted.source_url,
+                    raw=stmt.inserted.raw,
+                    user_id=stmt.inserted.user_id,
+                    capture_time=now,
+                )
+                session.execute(stmt)
                 count += 1
             session.commit()
+        logger.info(f"评论入库 merchant_id={merchant_id} 新增/更新={count} 条")
         return count

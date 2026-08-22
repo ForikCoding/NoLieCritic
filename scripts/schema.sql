@@ -166,9 +166,12 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE TABLE IF NOT EXISTS analysis_tasks (
   id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '主键',
   merchant_id BIGINT UNSIGNED  NOT NULL                COMMENT '商家 ID（文档字段 merchant_ref，外键 → merchants.id）',
+  report_id   BIGINT UNSIGNED  NULL                    COMMENT 'LLM 分析任务目标报告 ID（空 = 规则分析任务，外键 → analysis_reports.id）',
+  note_type   VARCHAR(32)      NULL                    COMMENT '笔记类型（非空 = 笔记生成任务：种草/避雷/中立/对比）',
   status      VARCHAR(32)      NOT NULL DEFAULT 'PENDING' COMMENT '状态（PENDING/ANALYZING/GENERATING/SUCCESS/FAILED）',
   progress    TINYINT UNSIGNED NOT NULL DEFAULT 0      COMMENT '进度（0-100）',
   error       TEXT             NULL                    COMMENT '错误信息',
+  heartbeat   DATETIME         NULL                    COMMENT '心跳（worker 处理时定期更新，前端据此判断任务是否活跃）',
   created_at  DATETIME         NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   finished_at DATETIME         NULL                    COMMENT '完成时间',
   PRIMARY KEY (id),

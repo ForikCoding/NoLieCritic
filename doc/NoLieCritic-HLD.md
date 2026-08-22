@@ -113,7 +113,7 @@
 | 异步任务 | 独立 worker 进程 + MySQL 任务表轮询（复用 analysis_tasks） | LLM 分析耗时长，需异步执行与重试；不引入外部消息队列 |
 | 关系数据库 | MySQL 9.1.0（含 JSON 类型） | 结构化实体 + 共识/关键词等半结构化数据，兼顾查询与扩展 |
 | 缓存 / 队列 | 进程内缓存（cachetools）+ MySQL | 结果缓存、请求去重（唯一索引）、限流（内存滑动窗口） |
-| LLM | Claude（Anthropic API） | 语义分析、摘要、文案生成，具备结构化输出能力 |
+| LLM | 本地 Ollama 小模型（如 qwen2.5:7b） | 语义分析、摘要、文案生成，本地推理无需 API key，支持 JSON 结构化输出 |
 | 评论相似度 | 文本向量（可先内嵌，后接 pgvector/向量库） | 识别模板化刷评 |
 | 数据接入 | mitmproxy 代理（自动接入桌面微信小程序） | 自动拦截评论接口流量并直接写入 MySQL |
 | 前端 | 轻量 SPA（Vite + React 或 Next.js） | 单页工具，报告与笔记分块渲染 |
@@ -276,8 +276,13 @@ notes（笔记）
   │   publish_suggestion(JSON), created_at
 
 analysis_tasks（分析任务）
-  ├─ id (PK), merchant_ref, status, progress, error, created_at, finished_at
+  ├─ id (PK), merchant_ref, report_id(可空，LLM任务目标报告),
+  │   note_type(可空，非空=笔记生成任务),
+  │   status, progress, error, heartbeat(心跳),
+  │   created_at, finished_at
 ```
+
+> `analysis_tasks` 字段区分三种任务：`report_id` 空 = 规则分析；`report_id` 非空 + `note_type` 空 = LLM 语义分析；`report_id` 非空 + `note_type` 非空 = 笔记生成。`heartbeat` 由 worker 处理时定期更新，前端据此判断任务是否活跃（区分「模型慢」与「worker 中断」）。
 
 > `reviews.features` 存放评论行为特征（时间、相似度、账号模式等），供评分与可信度模块复用，避免重复计算。
 
@@ -306,11 +311,14 @@ analysis_tasks（分析任务）
 | 方法 | 路径 | 说明 | 入参 | 出参 |
 | --- | --- | --- | --- | --- |
 | GET | `/api/v1/merchants` | 查询已入库商家列表 | — | `Merchant[]` |
-| POST | `/api/v1/tasks` | 对已入库商家创建分析任务 | `{ merchant_id }` | `{ task_id }` |
+| GET | `/api/v1/users` | 查询用户列表（含用户画像/刷评账号） | `page, page_size` | `{ items, total, page, page_size }` |
+| GET | `/api/v1/merchants/{id}/reviews` | 查询商家评论（含用户信息） | `page, page_size` | `{ items, total, page, page_size }` |
+| POST | `/api/v1/tasks` | 对已入库商家创建分析任务（规则部分） | `{ merchant_id }` | `{ task_id }` |
 | GET | `/api/v1/tasks/{task_id}` | 查询任务状态/进度 | — | `{ status, progress, result }` |
-| GET | `/api/v1/merchants/{id}/report` | 获取分析报告 | — | `AnalysisReport` |
-| POST | `/api/v1/notes` | 生成笔记 | `{ report_id, note_type, style, length }` | `{ note_id }` |
-| GET | `/api/v1/notes/{note_id}` | 获取笔记 | — | `Note` |
+| GET | `/api/v1/merchants/{id}/report` | 获取分析报告（含评分） | — | `AnalysisReport + score` |
+| POST | `/api/v1/reports/{report_id}/analyze` | 前端触发 LLM 语义分析 + 共识提炼 | — | `{ report_id, status }` |
+| POST | `/api/v1/notes` | 生成笔记（异步任务） | `{ report_id, note_type, style, length }` | `{ task_id }` |
+| GET | `/api/v1/reports/{id}/notes` | 获取报告最新笔记 | — | `Note` |
 
 统一响应结构：`{ code, message, data }`；错误码区分「参数错误 / 分析失败 / 生成失败 / 限流」。
 
@@ -328,7 +336,7 @@ analysis_tasks（分析任务）
 
 | 接口 | 用途 | 备注 |
 | --- | --- | --- |
-| Anthropic API（Claude） | 语义分析、摘要、笔记生成 | 结构化输出，流式可选 |
+| Ollama `/api/chat`（http://127.0.0.1:11434） | 语义分析、摘要、笔记生成 | 本地小模型，JSON 结构化输出 |
 
 ---
 
@@ -359,16 +367,19 @@ SUCCESS：返回 report_id，前端拉取报告
 ### 6.2 笔记生成流程
 
 ```
-用户选择笔记类型/风格/篇幅（或由评分自动建议）
+前端选择笔记类型（种草/避雷/中立/对比）
       │
       ▼
-读取 analysis_reports（真实数据源）
+POST /api/v1/notes → 创建笔记生成任务 → 立即返回 task_id（异步）
       │
       ▼
-笔记生成：标题(多备选) → 正文/分页 → 封面建议 → 话题标签 → 发布建议
+worker 后台执行：LLM 生成文案（标题/正文/标签）+ 规则组装 4 页分页
       │
       ▼
-落库 notes → 前端预览与一键复制
+落库 notes → 前端轮询 GET /tasks/{id} → 完成后 GET /reports/{id}/notes 展示
+      │
+      ▼
+前端预览 → 一键复制发布
 ```
 
 ### 6.3 真实性评分流程
@@ -443,6 +454,6 @@ labeled_reviews（已标注疑似/真实）
 ## 10. 待确认事项
 
 1. 小程序接入数据的字段结构版本兼容性（不同商家类型字段可能变化）。
-2. LLM 供应商与模型档位（默认 Claude 最新模型，需确认上下文与结构化输出能力）。
+2. 本地 Ollama 模型档位（默认 qwen2.5:7b，可按机器性能换 3b/13b；需确认推理速度与输出质量）。
 3. 前端渲染方案（SPA 框架选择）与部署环境（云主机规格）。
 4. 评分模型 V1 采用纯规则还是规则+轻量分类器（影响 Phase 1 交付周期）。

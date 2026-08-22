@@ -43,6 +43,7 @@ class TaskStatusOut(BaseModel):
     progress: int
     report_id: int | None = None
     error: str | None = None
+    heartbeat: str | None = None
 
 
 class NoteCreate(BaseModel):

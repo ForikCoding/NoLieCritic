@@ -204,10 +204,15 @@ class AnalysisTask(Base):
     merchant_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("merchants.id", ondelete="CASCADE"), nullable=False
     )
+    report_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("analysis_reports.id", ondelete="SET NULL")
+    )  # LLM 分析任务的目标报告；空 = 规则分析任务
+    note_type: Mapped[str | None] = mapped_column(String(32))  # 非空 = 笔记生成任务（种草/避雷/中立/对比）
     status: Mapped[TaskStatus] = mapped_column(
         Enum(TaskStatus), default=TaskStatus.PENDING, nullable=False
     )
     progress: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
     error: Mapped[str | None] = mapped_column(Text)
+    heartbeat: Mapped[datetime | None] = mapped_column(DateTime)  # 心跳：worker 处理时定期更新，前端据此判断任务是否活跃
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)

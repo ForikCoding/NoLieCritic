@@ -27,15 +27,37 @@ _SYSTEM_PROMPT = """你是一名餐饮评论分析专家。以下是一家餐厅
 }"""
 
 
+# LLM 提炼时抽样条数 + 单条截断（本地模型输入过长会推理超时）
+_MAX_SAMPLE = 30
+_MAX_COMMENT_CHARS = 60
+
+
 def analyze_sentiment(reviews: list[Review]) -> dict:
     """返回 dimensions + keywords 结构。
 
-    TODO:
-      - 评论过多时抽样（如 >500 条），避免超上下文
-      - 结构化输出改用 tool use 保证 JSON 合法
+    抽样 + 截断评论控制输入规模（本地模型推理慢），mention_rate 由模型基于抽样估算，
+    精确提及率由 summary 模块的规则统计兜底。
     """
-    text = "\n".join(f"- {r.content or ''}" for r in reviews if r.content)
-    user = f"评论（共 {len(reviews)} 条）：\n{text}"
-    result = call_llm(_SYSTEM_PROMPT, user, json_mode=True)
-    assert isinstance(result, dict)
-    return result
+    sampled = []
+    for r in reviews:
+        c = (r.content or "").strip()
+        if not c:
+            continue
+        sampled.append(c[:_MAX_COMMENT_CHARS])
+        if len(sampled) >= _MAX_SAMPLE:
+            break
+
+    text = "\n".join(f"- {c}" for c in sampled)
+    user = f"评论（共 {len(reviews)} 条，抽样展示 {len(sampled)} 条）：\n{text}"
+    try:
+        result = call_llm(_SYSTEM_PROMPT, user, json_mode=True)
+        assert isinstance(result, dict)
+        return result
+    except Exception:
+        # LLM 失败时回退为空结构（不阻塞主流程）
+        return {
+            "dimensions": {
+                "taste": {}, "environment": {}, "service": {}, "value": {},
+            },
+            "keywords": {"taste": [], "environment": [], "service": [], "dish": []},
+        }
