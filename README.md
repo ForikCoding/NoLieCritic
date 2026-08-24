@@ -45,7 +45,6 @@ NoLieCritic/
 │   ├── models/                 #   SQLAlchemy 数据模型
 │   ├── schemas/                #   Pydantic 契约
 │   ├── services/               #   应用服务层（编排/笔记服务）
-│   ├── tasks/                  #   任务 worker（轮询 MySQL 任务表）
 │   ├── tools/                  #   mitmproxy 抓包插件
 │   └── main.py                 #   FastAPI 入口
 ├── web/                        # 前端（Vue 3 + Vite）
@@ -89,10 +88,10 @@ pip install -r requirements.txt
 
 ### 2. 配置
 
-- 模型配置：编辑 `.env`（本地 Ollama：`OLLAMA_BASE_URL` / `OLLAMA_MODEL`，无需 API key）
+- 模型配置：编辑 `.env`，选择 LLM 供应商
+  - `LLM_PROVIDER=ollama`（默认）：本地 Ollama（`OLLAMA_BASE_URL` / `OLLAMA_MODEL`，无需 API key），需先 `ollama pull qwen2.5:7b`
+  - `LLM_PROVIDER=openai`：OpenAI 云端（`OPENAI_API_KEY` / `OPENAI_MODEL`），快且稳定，适合词云大量关键词生成
 - 数据库配置：编辑 `database.ini`，填入 MySQL 的 `user` / `password`
-
-> LLM 使用本地 Ollama 小模型（默认 `qwen2.5:7b`），需先安装 Ollama 并 `ollama pull qwen2.5:7b`。
 
 ### 3. 初始化数据库
 
@@ -107,7 +106,7 @@ mysql -u root -p < scripts/schema.sql
 **① 首次使用：安装并信任根证书**
 
 ```bash
-mitmdump --version   # 首次运行会在 ~/.mitmproxy 生成 mitmproxy-ca-cert.p12
+.venv/Scripts/mitmdump.exe --version   # 首次运行会在 ~/.mitmproxy 生成 mitmproxy-ca-cert.p12
 ```
 
 双击 `mitmproxy-ca-cert.p12` 导入「受信任的根证书颁发机构」，否则 HTTPS 流量无法解密。
@@ -153,15 +152,7 @@ npm run dev    # 启动开发服务器
 
 > 前端通过 Vite 代理把 `/api` 转发到 `http://127.0.0.1:8000`，无需额外跨域配置。
 
-#### 5.3 启动任务 worker（分析 + 生成笔记）
-
-```bash
-.venv\Scripts\python.exe -m app.tasks.worker
-```
-
-worker 轮询分析任务，执行真实性评分、语义分析、笔记生成。**worker 需长期运行**，否则前端触发的分析/笔记任务会卡住（前端通过心跳判断任务是否活跃）。
-
-> ⚠️ 三个进程需同时运行：后端 API + worker + 前端。worker 无 `--reload`，改代码后需重启。
+> 分析（规则/LLM）、笔记生成均为**同步执行**（后端请求内直接跑），无需额外 worker 进程。只需 2 个进程：后端 API + 前端。
 
 ## 使用流程
 
@@ -169,17 +160,16 @@ worker 轮询分析任务，执行真实性评分、语义分析、笔记生成�
 2. **触发分析**：Web 选择已入库商家 → 触发分析（规则部分）→ 再点「AI 语义分析」（LLM，前端触发）
 3. **生成笔记**：选笔记类型（种草/避雷/中立）→ 生成小红书笔记 → 复制发布
 
-> 规则分析与 LLM 分析、笔记生成均走异步任务，前端轮询进度（含心跳，判断任务活跃性）。
+> 分析（规则/LLM）与笔记生成均**同步执行**：后端在请求内直接跑完（本地模型约 1-2 分钟），前端等待时显示「约 1-2 分钟，请勿关闭页面」。
 
 ## 日志与可观测性
 
 - **日志**：控制台 + 文件双输出，日志文件 `output/logs/app.log`（10MB 轮转 × 5）。
   - 请求访问日志：方法 / 路径 / 状态码 / 耗时
-  - 任务日志：task_id / 商家 / 类型 / 耗时 / 失败堆栈
+  - 分析日志：语义分析 / 共识提炼耗时
   - LLM 日志：模型 / 耗时 / 重试
   - 入库日志：商家 / 条数
-- **错误码**：统一响应 `{ code, message, data }`，业务错误码见 LDD 5.3（如 40401 商家不存在、40901 任务冲突）。
-- **心跳机制**：worker 处理任务时更新 `heartbeat`，前端据此区分「任务执行中」与「worker 中断」（心跳超 5 分钟提示）。
+- **错误码**：统一响应 `{ code, message, data }`，业务错误码见 LDD 5.3（如 40401 商家不存在、40402 报告/笔记不存在、40003 需先 AI 语义分析）。
 
 ## API 概览
 
@@ -188,11 +178,10 @@ worker 轮询分析任务，执行真实性评分、语义分析、笔记生成�
 | GET | `/api/v1/merchants` | 已入库商家列表 |
 | GET | `/api/v1/users` | 用户列表（分页） |
 | GET | `/api/v1/merchants/{id}/reviews` | 商家评论（分页） |
-| POST | `/api/v1/tasks` | 创建规则分析任务 `{ merchant_id }` |
-| GET | `/api/v1/tasks/{task_id}` | 查询任务状态/进度 |
+| POST | `/api/v1/tasks` | 同步规则分析 `{ merchant_id }` |
 | GET | `/api/v1/merchants/{id}/report` | 获取分析报告（含评分） |
-| POST | `/api/v1/reports/{id}/analyze` | 触发 LLM 语义分析（异步） |
-| POST | `/api/v1/notes` | 生成笔记（异步）`{ report_id, note_type }` |
+| POST | `/api/v1/reports/{id}/analyze` |  LLM 语义分析（约 1-2 分钟） |
+| POST | `/api/v1/notes` | 同步生成笔记 `{ report_id, note_type }`（约 1-2 分钟） |
 | GET | `/api/v1/reports/{id}/notes` | 获取报告最新笔记 |
 
 ## 文档

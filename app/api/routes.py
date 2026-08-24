@@ -7,21 +7,15 @@ from sqlalchemy.orm import Session
 
 from app.core.db import get_session_factory
 from app.core.errors import (
-    CODE_ANALYZE_FAILED,
     CODE_MERCHANT_NOT_FOUND,
     CODE_REPORT_NOT_FOUND,
-    CODE_TASK_EXISTS,
     BusinessError,
 )
-from app.models.models import AnalysisReport, AnalysisTask, AuthenticityScore, Merchant, Note, Review, TaskStatus, User
-from app.schemas.schemas import (
-    ApiResponse,
-    MerchantOut,
-    NoteCreate,
-    TaskCreate,
-    TaskOut,
-    TaskStatusOut,
-)
+from app.generator.note import NoteOptions
+from app.models.models import AnalysisReport, AuthenticityScore, Merchant, Note, Review, User
+from app.schemas.schemas import ApiResponse, MerchantOut, NoteCreate, TaskCreate
+from app.services.analyzer import analyze_llm, run_analysis
+from app.services.note_service import create_note
 
 router = APIRouter()
 
@@ -82,37 +76,11 @@ def list_users(page: int = 1, page_size: int = 20, db: Session = Depends(get_db)
 def create_task(body: TaskCreate, db: Session = Depends(get_db)):
     if db.get(Merchant, body.merchant_id) is None:
         raise BusinessError(CODE_MERCHANT_NOT_FOUND, "商家不存在")
-    # 任务已存在（同商家有 PENDING/ANALYZING 任务）→ 40901
-    existing = db.execute(
-        select(AnalysisTask)
-        .where(
-            AnalysisTask.merchant_id == body.merchant_id,
-            AnalysisTask.status.in_([TaskStatus.PENDING, TaskStatus.ANALYZING]),
-        )
-        .limit(1)
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise BusinessError(CODE_TASK_EXISTS, "该商家已有进行中的分析任务")
-    task = AnalysisTask(merchant_id=body.merchant_id, status=TaskStatus.PENDING)
-    db.add(task)
+    # 同步执行规则分析（虚假识别/可信度/评分/报告骨架），直接返回结果
+    report = run_analysis(db, body.merchant_id)
     db.commit()
-    db.refresh(task)
-    return ApiResponse(data=TaskOut(task_id=task.id).model_dump())
-
-
-@router.get("/tasks/{task_id}", response_model=ApiResponse)
-def get_task(task_id: int, db: Session = Depends(get_db)):
-    task = db.get(AnalysisTask, task_id)
-    if task is None:
-        raise BusinessError(CODE_REPORT_NOT_FOUND, "任务不存在")
-    # TODO: 任务成功后回填 report_id（查该商家最新报告）
     return ApiResponse(
-        data=TaskStatusOut(
-            status=task.status.value,
-            progress=task.progress,
-            error=task.error,
-            heartbeat=task.heartbeat.isoformat() if task.heartbeat else None,
-        ).model_dump()
+        data={"report_id": report.id, "status": "done"}
     )
 
 
@@ -137,6 +105,15 @@ def get_report(merchant_id: int, db: Session = Depends(get_db)):
                 "conclusion": score.conclusion if score else None,
                 "analyzed": score.analyzed_count if score else None,
                 "filtered": score.filtered_count if score else None,
+                # 6 维评分拆解（雷达图用）
+                "dimensions": [
+                    {"key": "behavior", "label": "评论者行为", "score": float(score.dim_behavior or 0)},
+                    {"key": "content_quality", "label": "内容质量", "score": float(score.dim_content_quality or 0)},
+                    {"key": "time_distribution", "label": "时间分布", "score": float(score.dim_time_distribution or 0)},
+                    {"key": "ratio", "label": "好差评比例", "score": float(score.dim_ratio or 0)},
+                    {"key": "repurchase", "label": "复购关联", "score": float(score.dim_repurchase or 0)},
+                    {"key": "listing_months", "label": "收录时长", "score": float(score.dim_listing_months or 0)},
+                ] if score else None,
             } if score else None,
             "dimensions": report.dimensions,
             "positive_consensus": report.positive_consensus,
@@ -150,19 +127,13 @@ def get_report(merchant_id: int, db: Session = Depends(get_db)):
 
 @router.post("/reports/{report_id}/analyze", response_model=ApiResponse)
 def analyze_report_llm(report_id: int, db: Session = Depends(get_db)):
-    """前端显式触发 LLM 分析（异步）：创建任务，worker 后台执行，返回 task_id。"""
-    report = db.get(AnalysisReport, report_id)
-    if report is None:
-        raise BusinessError(CODE_REPORT_NOT_FOUND, "报告不存在")
-    task = AnalysisTask(
-        merchant_id=report.merchant_id,
-        report_id=report.id,
-        status=TaskStatus.PENDING,
-    )
-    db.add(task)
+    """前端显式触发 LLM 分析（同步执行）：语义分析 + 共识提炼，回填报告。"""
+    try:
+        report = analyze_llm(db, report_id)
+    except ValueError as exc:
+        raise BusinessError(CODE_REPORT_NOT_FOUND, str(exc))
     db.commit()
-    db.refresh(task)
-    return ApiResponse(data=TaskOut(task_id=task.id).model_dump())
+    return ApiResponse(data={"report_id": report.id, "status": "done"})
 
 
 @router.get("/merchants/{merchant_id}/reviews", response_model=ApiResponse)
@@ -212,20 +183,16 @@ def list_reviews(merchant_id: int, page: int = 1, page_size: int = 20, db: Sessi
 
 @router.post("/notes", response_model=ApiResponse)
 def create_note_api(body: NoteCreate, db: Session = Depends(get_db)):
-    """生成笔记（异步）：创建任务，worker 后台执行，返回 task_id。"""
-    report = db.get(AnalysisReport, body.report_id)
-    if report is None:
-        raise BusinessError(CODE_REPORT_NOT_FOUND, "报告不存在")
-    task = AnalysisTask(
-        merchant_id=report.merchant_id,
-        report_id=report.id,
-        note_type=body.note_type,
-        status=TaskStatus.PENDING,
-    )
-    db.add(task)
+    """生成笔记（同步执行）：LLM 生成文案 + 规则组装分页。"""
+    opts = NoteOptions(note_type=body.note_type, style=body.style, length=body.length)
+    try:
+        note = create_note(db, body.report_id, opts)
+    except BusinessError:
+        raise  # 业务错误（如需要先 LLM 分析）透传
+    except ValueError as exc:
+        raise BusinessError(CODE_REPORT_NOT_FOUND, str(exc))
     db.commit()
-    db.refresh(task)
-    return ApiResponse(data=TaskOut(task_id=task.id).model_dump())
+    return ApiResponse(data={"note_id": note.id, "status": "done"})
 
 
 @router.get("/reports/{report_id}/notes", response_model=ApiResponse)

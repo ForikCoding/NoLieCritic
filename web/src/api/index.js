@@ -30,21 +30,28 @@ export function listUsers(page = 1, pageSize = 20) {
     .then((r) => r.data.data)
 }
 
+// LLM 分析/笔记生成耗时长（本地模型慢 + 可能重试，可达 5-8 分钟），同步等待，超时调大
+const LONG_TIMEOUT = 600000  // 10 分钟
+
 export function createTask(merchantId) {
-  return api.post('/tasks', { merchant_id: merchantId }).then((r) => r.data.data)
+  // 同步执行规则分析（秒级）
+  return api
+    .post('/tasks', { merchant_id: merchantId }, { timeout: 60000 })
+    .then((r) => r.data.data)
 }
 
 export function analyzeReport(reportId) {
-  // 异步触发：创建任务，立即返回 task_id
-  return api.post(`/reports/${reportId}/analyze`).then((r) => r.data.data)
-}
-
-export function getTaskStatus(taskId) {
-  return api.get(`/tasks/${taskId}`).then((r) => r.data.data)
+  // 同步执行 LLM 语义分析（本地模型约 4-5 分钟）
+  return api
+    .post(`/reports/${reportId}/analyze`, null, { timeout: LONG_TIMEOUT })
+    .then((r) => r.data.data)
 }
 
 export function createNote(reportId, noteType) {
-  return api.post('/notes', { report_id: reportId, note_type: noteType }).then((r) => r.data.data)
+  // 同步执行笔记生成（本地模型约 2 分钟）
+  return api
+    .post('/notes', { report_id: reportId, note_type: noteType }, { timeout: LONG_TIMEOUT })
+    .then((r) => r.data.data)
 }
 
 export function getReportNotes(reportId) {

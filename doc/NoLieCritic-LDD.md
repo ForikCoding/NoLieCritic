@@ -57,7 +57,7 @@
 | 摘要/共识模块 | `app/engine/summary.py` | 分析引擎层 |
 | 可信度标识模块 | `app/engine/credibility.py` | 分析引擎层 |
 | 笔记生成模块 | `app/generator/note.py`、`app/generator/title.py` | 内容生成层 |
-| 任务编排模块 | `app/services/`、`app/tasks/` | 应用服务层 |
+| 应用服务模块 | `app/services/`（analyzer / note_service） | 应用服务层 |
 | Web 应用模块 | `app/api/`、`web/` | 展示层 |
 
 ### 2.3 技术栈
@@ -692,63 +692,28 @@ def label(r) -> str:
 - **热力图**（第 2 页）：关键词 + 提及率（`{word, mention_rate}`），由 `_word_rates` 规则统计（非 LLM 估算）。
 - 封面建议/发布建议用规则默认值（基于标题与商家信息），不占 LLM 输出。
 - **本地模型性能约束**：qwen2.5:7b CPU 约 3-4 token/秒，限制 `num_predict=280`、正文 50-80 字，单次生成 ~60-120s。
-- 笔记生成走**异步任务**（worker 后台执行），前端轮询进度，不阻塞请求。
+- 笔记生成**同步执行**（请求内跑完），前端等待时显示 loading 提示。
 
 ---
 
-### 3.8 任务编排模块（services / tasks）
+### 3.8 应用服务层（services）
 
-#### 3.8.1 状态机
+#### 3.8.1 设计：同步执行（无 worker 进程）
 
-```
-PENDING → ANALYZING → GENERATING → SUCCESS
-   └─────────────→ FAILED（任一阶段异常）
-```
+分析（规则/LLM）与笔记生成均**同步执行**——后端在 HTTP 请求内直接跑完，无需独立 worker 进程、任务表轮询或心跳机制。前端等待时显示「约 1-2 分钟，请勿关闭页面」（axios timeout 调大至 300s）。
 
-#### 3.8.2 无 Redis 的任务队列实现要点
-
-- `analysis_tasks` 表即队列；worker 进程轮询 `status='PENDING'`。
-- 取任务用 `SELECT ... WHERE status='PENDING' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`，防止多 worker 并发重复消费。
-- 阶段推进幂等：分析完成写 `analysis_reports` 后再更新状态，任务重试时先查已存在的报告/评分，避免重复生成。
-- 进度字段 `progress` 0→100，前端轮询或 SSE 读取。
-
-#### 3.8.2.1 心跳机制（区分「任务执行中」与「任务中断」）
-
-本地模型推理慢（数十秒~2 分钟），前端**一直等待**（不超时结束）。为区分「模型正在跑（正常等待）」与「worker 挂了/任务中断（还在傻等）」，采用**心跳机制**：
-
-- `analysis_tasks.heartbeat`：worker 处理任务时定期更新（认领任务、analyze_llm 各阶段 30%/70%/95%、笔记生成阶段）。
-- 前端轮询 `GET /tasks/{id}` 拿到 `heartbeat`，对比 `now - heartbeat`：
-  - **< 5 分钟**：任务活跃，正常显示进度与阶段文本。
-  - **≥ 5 分钟**：心跳超时，提示「⚠️ 任务长时间无心跳，worker 可能未运行」，但**继续等待**（模型可能仍在跑）。
-- 网络错误不中断轮询，提示重试。
-- 前端用 `status` 判断完成（SUCCESS/FAILED）才结束轮询。
-
-**心跳阈值**：5 分钟（覆盖单次 LLM 调用最长 ~2 分钟 + 余量）。
-
-#### 3.8.2.2 LLM 分析由前端触发（本地模型）
-
-本地 Ollama 模型推理慢（CPU 上数十秒），因此 **LLM 调用（语义分析 3.4 / 共识提炼 3.5）不由分析流程触发，由前端页面显式触发**：
-
-- `run_analysis`（分析任务流程）**只做规则部分**：虚假识别 / 可信度 / 评分 / 创建报告骨架（LLM 字段留空）。
-- **前端触发** `POST /api/v1/reports/{report_id}/analyze` → 创建 `analysis_tasks`（带 `report_id`），**立即返回 task_id**（异步）。
-- worker 后台执行 `analyze_llm()`（语义分析 + 共识提炼），回填报告；前端轮询 `GET /tasks/{task_id}` 获取进度。
-- `analysis_tasks.report_id` 区分任务类型：**非空 = LLM 分析任务**（执行 `analyze_llm`），**空 = 规则分析任务**（执行 `run_analysis`）。
-- LLM 结果随报告存入 `analysis_reports`（dimensions / keywords / consensus / top_dishes）。
-- 笔记生成（3.7）也由前端触发，结果存 `notes`。
-- 幂等：`run_analysis` 开头查该商家是否已有报告，已有则直接返回，不重复分析。
-
-**流程分工**：
-
-| 动作 | 触发方 | 执行 | 是否阻塞前端 |
+| 动作 | 触发方 | 执行 | 前端 |
 | --- | --- | --- | --- |
-| 规则分析 | `POST /tasks` → worker | 虚假识别 / 可信度 / 评分 / 报告骨架 | 异步，前端轮询 |
-| LLM 语义分析 | `POST /reports/{id}/analyze` → worker | 四维语义 + 共识提炼 → 回填报告 | 异步，前端轮询 |
-| 笔记生成 | `POST /notes` → worker | LLM 生成文案 + 规则组装分页 → 存 notes | 异步，前端轮询 |
+| 规则分析 | `POST /tasks` → `run_analysis` | 虚假识别 / 可信度 / 评分 / 报告骨架（秒级） | 同步等待 |
+| LLM 语义分析 | `POST /reports/{id}/analyze` → `analyze_llm` | 四维语义 + 共识提炼 → 回填报告（约 1-2 分钟） | 同步等待 |
+| 笔记生成 | `POST /notes` → `create_note` | LLM 生成文案 + 规则组装分页 → 存 notes（约 1-2 分钟） | 同步等待 |
 
-任务类型由 `analysis_tasks` 字段区分：
-- `report_id` 为空 → 规则分析（`run_analysis`）
-- `report_id` 非空 + `note_type` 为空 → LLM 语义分析（`analyze_llm`）
-- `report_id` 非空 + `note_type` 非空 → 笔记生成（`create_note`）
+#### 3.8.2 编排
+
+- **`run_analysis(merchant_id)`**：规则部分（无 LLM）——虚假识别（含用户级）→ 可信度 → 评分 → 创建报告骨架。**覆盖策略**：该商家已有报告/评分则先删除（notes 随报告级联删），再重新生成。
+- **`analyze_llm(report_id)`**：LLM 部分——语义分析（3.4）→ 关键词提及率统计 → 共识提炼（3.5），回填报告的 dimensions / keywords / consensus / top_dishes。
+- **`create_note(report_id, opts)`**：笔记生成（3.7）——LLM 生成文案 + 规则组装分页，存 notes。
+- 顺序约束：先规则分析（生成报告骨架）→ 再 LLM 分析（填充 LLM 字段）→ 后笔记生成（基于完整报告）。前端按钮保证顺序。
 
 ---
 
@@ -756,7 +721,7 @@ PENDING → ANALYZING → GENERATING → SUCCESS
 
 - 单页工具：商家列表 → 选择商家触发分析 → 查看报告 → 生成笔记 → 复制。
 - **商家详情页**提供：🚀 触发分析、🤖 AI 语义分析、📝 生成笔记（含类型选择：种草/避雷/中立）、📋 复制笔记。
-- 任务进度轮询 `GET /tasks/{id}`（间隔 2s）：AI 分析 / 笔记生成均异步，显示进度条与阶段文本；通过 `heartbeat` 判断任务活跃性（正常执行 vs 可能中断，见 3.8.2.1）。
+- AI 分析 / 笔记生成均**同步执行**：按钮显示 loading「约 1-2 分钟，请勿关闭页面」，axios timeout 调大（300s），完成/失败后刷新结果并显示错误。
 - 笔记展示：标题、正文、话题标签、4 页分页 JSON，一键复制到剪贴板。
 
 ---
@@ -774,7 +739,7 @@ PENDING → ANALYZING → GENERATING → SUCCESS
 | authenticity_scores | merchant_id, total_score, dim_behavior, dim_content_quality, dim_time_distribution, dim_ratio, dim_repurchase, dim_listing_months, weights, analyzed_count, filtered_count, conclusion | PK id；idx(merchant_id) |
 | analysis_reports | merchant_id, score_id, dimensions, positive_consensus, negative_consensus, controversy, keywords, top_dishes | PK id；idx(merchant_id)(score_id) |
 | notes | report_id, note_type, style, length, title, titles_alt, cover_suggestion, pages, body, hashtags, publish_suggestion | PK id；idx(report_id) |
-| analysis_tasks | merchant_id, report_id, note_type, status, progress, error, heartbeat, created_at, finished_at | PK id；idx(merchant_id)(status) |
+| analysis_tasks | merchant_id, report_id, note_type, status, progress, error, heartbeat, created_at, finished_at（同步执行后不再使用，保留兼容） | PK id |
 
 ### 4.2 JSON 字段结构
 
@@ -874,32 +839,33 @@ merchants 1 ── n analysis_tasks
 
 #### ② POST /api/v1/tasks
 
-对已入库商家创建分析任务。
+对已入库商家执行规则分析（同步，秒级）。
 
 ```
 请求: { "merchant_id": 1 }
-响应 data: { "task_id": 123 }
+响应 data: { "report_id": 456, "status": "done" }
 ```
 
-#### ③ GET /api/v1/tasks/{task_id}
-
-查询任务状态（含心跳，前端据此判断任务活跃性）。
-
-```
-响应 data: { "status": "ANALYZING", "progress": 30, "report_id": null, "error": null, "heartbeat": "2026-08-22T10:00:00" }
-```
-
-#### ④ GET /api/v1/merchants/{id}/report
+#### ③ GET /api/v1/merchants/{id}/report
 
 获取分析报告（含评分 + 共识 + 关键词 + 菜品）。
 
+#### ④ POST /api/v1/reports/{report_id}/analyze
+
+执行 LLM 语义分析 + 共识提炼（同步，约 1-2 分钟）。
+
+```
+请求: POST /api/v1/reports/456/analyze
+响应 data: { "report_id": 456, "status": "done" }
+```
+
 #### ⑤ POST /api/v1/notes
 
-生成笔记。
+生成笔记（同步，约 1-2 分钟）。
 
 ```
 请求: { "report_id": 456, "note_type": "种草", "style": "口语化", "length": "长篇" }
-响应 data: { "task_id": 789 }（异步任务，前端轮询 GET /tasks/{id}）
+响应 data: { "note_id": 789, "status": "done" }
 ```
 
 #### ⑥ GET /api/v1/reports/{report_id}/notes
@@ -916,9 +882,9 @@ merchants 1 ── n analysis_tasks
 | --- | --- | --- |
 | 0 | 成功 | 200 |
 | 40001 | 参数错误 | 400 |
+| 40003 | 需要先进行 AI 语义分析（生成笔记前检查报告 LLM 字段） | 400 |
 | 40401 | 商家不存在 | 404 |
-| 40402 | 报告/笔记/任务不存在 | 404 |
-| 40901 | 任务已存在/进行中 | 409 |
+| 40402 | 报告/笔记不存在 | 404 |
 | 50001 | 分析失败 | 500 |
 | 50002 | 生成失败 | 500 |
 | 42901 | 限流 | 429 |
@@ -927,7 +893,7 @@ merchants 1 ── n analysis_tasks
 - 业务异常用 `BusinessError(code, message)` 抛出，异常处理器统一返回 `{ code, message, data }`。
 - HTTPException / 参数校验错误（RequestValidationError）也归一为同一响应结构。
 - 错误码 → HTTP 状态码映射见 `ERROR_HTTP_STATUS`。
-- `POST /tasks` 检查同商家是否已有 PENDING/ANALYZING 任务，有则返回 40901（防重复提交）。
+- 同步执行后无任务冲突场景，40901 已不使用（保留错误码定义）。
 
 ### 5.4 模块间内部接口
 
@@ -960,20 +926,22 @@ merchants 1 ── n analysis_tasks
         ReviewStore.insert_reviews() ──▶ MySQL (reviews / merchants)
 ```
 
-### 6.2 分析任务时序
+### 6.2 分析流程时序（同步执行）
 
 ```
-Web ──POST /tasks {merchant_id}──▶ API ──创建 analysis_tasks(PENDING)──▶ MySQL
+Web ──POST /tasks {merchant_id}──▶ API ──同步执行 run_analysis──▶ MySQL
                                         │
-                              worker 轮询（FOR UPDATE SKIP LOCKED）
+        ① detect_fake → ② 可信度 → ③ score_merchant（秒级，无 LLM）
                                         │
-        ① detect_fake → ② score_merchant → ③ analyze_sentiment(LLM)
+        ④ 创建报告骨架 → 写 authenticity_scores + analysis_reports
                                         │
-        ④ build_report → 写 authenticity_scores + analysis_reports
-                                        │
-        ⑤ generate_note(LLM) → 写 notes
-                                        │
-        status=SUCCESS ──▶ Web 轮询到完成 ──▶ 展示报告/笔记
+        ──▶ 返回 report_id ──▶ Web 展示评分/报告骨架
+
+Web ──POST /reports/{id}/analyze──▶ API ──同步执行 analyze_llm──▶
+        │
+        ① 语义分析(LLM, ~90s) → ② 关键词提及率 → ③ 共识提炼(LLM, ~15s)
+        │
+        ──▶ 回填报告 dimensions/keywords/consensus ──▶ Web 展示完整报告
 ```
 
 ### 6.3 笔记生成时序
@@ -1023,8 +991,7 @@ Web ──POST /notes {report_id, type, style, length}──▶ API
 | --- | --- |
 | 抓包响应非 JSON | 静默跳过，debug 日志 |
 | 评论缺 external_id | 跳过入库，debug 日志 |
-| LLM 调用超时/失败 | 重试 2 次，仍失败任务置 FAILED，error 落库 |
-| 任务重复消费 | `FOR UPDATE SKIP LOCKED` + 状态机幂等 |
+| LLM 调用超时/失败 | 重试 2 次，仍失败抛 RuntimeError（sentiment/summary/note 层容错为空结果） |
 | 数据库写入冲突 | `INSERT ... ON DUPLICATE KEY UPDATE` 覆盖更新（`insert_reviews` 用 MySQL 方言实现，唯一索引 `uk_reviews_merchant_external` 触发时覆盖而非报错） |
 
 ### 8.2 日志
@@ -1044,7 +1011,6 @@ Web ──POST /notes {report_id, type, style, length}──▶ API
 | OLLAMA_MODEL | 本地模型 ID | qwen2.5:7b |
 | SCORE_WEIGHTS | 6 维权重 JSON | 见 4.2 |
 | SUSPECT_THRESHOLD | 虚假判定阈值 | 0.5 |
-| WORKER_POLL_INTERVAL | 任务轮询间隔 | 2s |
 | LLM_TIMEOUT | LLM 超时（本地模型较慢） | 180s |
 | LLM_MAX_RETRIES | LLM 重试次数 | 2 |
 
@@ -1067,6 +1033,6 @@ Web ──POST /notes {report_id, type, style, length}──▶ API
 
 ## 11. 部署与运行
 
-- `docker-compose.yml`：MySQL 9.1.0 + API + worker（+ mitmproxy 由用户本机运行）。
+- `docker-compose.yml`：MySQL 9.1.0 + API（+ mitmproxy 由用户本机运行）。
 - 初始化：`mysql < scripts/schema.sql`。
-- 运行：API 服务 + 1 个 worker 进程（MVP 单 worker 即可，多 worker 时靠 `SKIP LOCKED` 保证并发安全）。
+- 运行：API 服务（同步执行分析/笔记，无独立 worker 进程）。

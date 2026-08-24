@@ -14,7 +14,15 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.engine import credibility, fake_detection, scoring, sentiment, summary
-from app.models.models import AnalysisReport, AnalysisTask, Merchant, Review, TaskStatus, User
+from app.models.models import (
+    AnalysisReport,
+    AnalysisTask,
+    AuthenticityScore,
+    Merchant,
+    Review,
+    TaskStatus,
+    User,
+)
 
 logger = get_logger("analyzer")
 
@@ -40,18 +48,18 @@ def run_analysis(
     if merchant is None:
         raise ValueError(f"商家不存在: {merchant_id}")
 
-    # 幂等复用：已有报告直接返回
-    existing = session.execute(
-        select(AnalysisReport)
-        .where(AnalysisReport.merchant_id == merchant_id)
-        .order_by(AnalysisReport.id.desc())
-        .limit(1)
-    ).scalar_one_or_none()
-    if existing is not None:
-        if task is not None:
-            task.status = TaskStatus.SUCCESS
-            task.progress = 100
-        return existing
+    # 覆盖策略：删除该商家旧评分与旧报告（notes 随报告级联删除），重新生成
+    old_scores = session.execute(
+        select(AuthenticityScore).where(AuthenticityScore.merchant_id == merchant_id)
+    ).scalars().all()
+    for s in old_scores:
+        session.delete(s)
+    old_reports = session.execute(
+        select(AnalysisReport).where(AnalysisReport.merchant_id == merchant_id)
+    ).scalars().all()
+    for r in old_reports:
+        session.delete(r)  # notes 外键 ON DELETE CASCADE 随报告删除
+    session.flush()
 
     reviews = session.execute(
         select(Review).where(Review.merchant_id == merchant_id)
@@ -108,15 +116,37 @@ def run_analysis(
     return report
 
 
-def _word_rates(reviews: list[Review], words: list[str]) -> list[dict]:
-    """规则统计一组关键词在评论中的提及率（热力图数据）。"""
+# 热力图最低显示阈值：mention_rate 低于此值会被前端 `toFixed(0)` 显示为「0%」，
+# 与"无数据"无法区分，故直接剔除。0.005 对应「0.5%」取整为 1%，保证展示效果。
+_MIN_DISPLAY_RATE = 0.005
+
+
+def _word_rates(reviews: list[Review], words: list) -> list[dict]:
+    """规则统计一组关键词在评论中的提及率（热力图数据）。
+
+    兼容 LLM 返回的两种结构：字符串列表（["毛肚", ...]）或对象列表（[{"word": "毛肚"}, ...]）。
+    自动过滤 mention_rate < `_MIN_DISPLAY_RATE`（即会显示为 0%）的词。
+    """
     total = len(reviews) or 1
     result = []
-    for w in words:
-        if not w:
+    for item in (words or []):
+        if not item:
             continue
-        hits = sum(1 for r in reviews if w in (r.content or ""))
-        result.append({"word": w, "mention_rate": round(hits / total, 4)})
+        # 兼容字符串或 {word: ...} 两种输入
+        if isinstance(item, str):
+            word = item
+        elif isinstance(item, dict):
+            word = item.get("word")
+        else:
+            continue
+        if not word:
+            continue
+        hits = sum(1 for r in reviews if word in (r.content or ""))
+        rate = round(hits / total, 4)
+        # 过滤掉会显示为 0% 的词（避免热力图出现无意义数据）
+        if rate < _MIN_DISPLAY_RATE:
+            continue
+        result.append({"word": word, "mention_rate": rate})
     return result
 
 
@@ -135,10 +165,14 @@ def analyze_llm(
         raise ValueError(f"报告不存在: {report_id}")
 
     merchant = session.get(Merchant, report.merchant_id)
+    # 按评论时间倒序（最新在前），便于语义分析/共识提炼取最新评论
     reviews = session.execute(
-        select(Review).where(Review.merchant_id == report.merchant_id)
+        select(Review)
+        .where(Review.merchant_id == report.merchant_id)
+        .order_by(Review.posted_at.desc())
     ).scalars().all()
 
+    # 排除疑似虚假评论
     real_reviews = [r for r in reviews if not r.is_suspected]
 
     # ① 语义分析（本地模型，最耗时）
@@ -148,16 +182,28 @@ def analyze_llm(
         task.heartbeat = datetime.now()
         session.commit()
     t0 = datetime.now()
+    # analyze_sentiment 内部已强制 3 次重试 + 结构校验；失败会抛 BusinessError，
+    # 由 routes.py 全局异常处理器转 HTTP 500 + code=50003 给前端，不再静默兜底。
     sentiment_result = sentiment.analyze_sentiment(real_reviews)
     logger.info(f"语义分析完成 merchant_id={report.merchant_id} 耗时={(datetime.now()-t0).total_seconds():.1f}s")
     report.dimensions = sentiment_result.get("dimensions")
 
     # 关键词规则统计提及率（热力图数据：每组关键词 → {word, mention_rate}）
+    # 注意：raw_keywords 已由 sentiment.analyze_sentiment 的 _validate_keywords 保证
+    # taste/environment/service/dish 四组均非空，无需在这里再校验。
     raw_keywords = sentiment_result.get("keywords") or {}
+    # 记录每组数量 + 前 3 个样本，便于后续热力图展示效果排查
+    group_summary = {
+        g: {"count": len(items or []), "sample": (items or [])[:3]}
+        for g, items in raw_keywords.items()
+    }
+    logger.info(f"语义分析关键词分组 merchant_id={report.merchant_id} {group_summary}")
     report.keywords = {
         group: _word_rates(real_reviews, words)
         for group, words in raw_keywords.items()
     }
+    # 分步持久化：语义分析结果先落库（即使共识提炼失败/慢，刷新不丢语义结果）
+    session.commit()
 
     # ② 共识提炼（LLM 提炼 + 规则统计提及率）
     if task is not None:

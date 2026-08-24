@@ -44,8 +44,8 @@
 1. **数据可追溯**：笔记中的评分、样本量、提及率等数字必须来自分析报告，生成层不得编造。
 2. **合规优先**：仅分析用户本人抓包的公开评论文本，不存储用户个人可识别信息。
 3. **接入与分析解耦**：mitmproxy 代理接入与分析引擎解耦，接入数据入库后作为分析输入，不污染分析引擎。
-4. **异步优先**：LLM 分析耗时较长，全部走异步任务，前端轮询状态。
-5. **轻量部署**：MVP 定位为工具页而非平台，单体服务 + 异步任务即可支撑。
+4. **同步执行**：规则/LLM 分析、笔记生成均同步执行（LLM 慢但可接受），无独立 worker 进程，前端等待时显示 loading。
+5. **轻量部署**：MVP 定位为工具页而非平台，单体服务即可支撑（API + 前端两个进程）。
 
 ---
 
@@ -53,7 +53,7 @@
 
 ### 2.1 总体架构
 
-系统采用**分层 + 异步任务**架构。数据由桌面微信小程序经 mitmproxy 代理自动接入，自上而下按数据流分为 6 层：
+系统采用**分层**架构（分析/笔记生成同步执行，无独立 worker）。数据由桌面微信小程序经 mitmproxy 代理自动接入，自上而下按数据流分为 6 层：
 
 ```
                桌面微信小程序（大众点评 / 美团）
@@ -109,8 +109,7 @@
 | 分类 | 选型 | 理由 |
 | --- | --- | --- |
 | 后端语言 | Python 3.11+ | 与现有爬虫同栈；LLM / 数据分析生态成熟 |
-| Web 框架 | FastAPI | 异步高性能，天然适配 LLM 长耗时调用与 SSE 进度推送 |
-| 异步任务 | 独立 worker 进程 + MySQL 任务表轮询（复用 analysis_tasks） | LLM 分析耗时长，需异步执行与重试；不引入外部消息队列 |
+| Web 框架 | FastAPI | 异步高性能，同步端点在线程池执行，天然适配 LLM 长耗时调用 |
 | 关系数据库 | MySQL 9.1.0（含 JSON 类型） | 结构化实体 + 共识/关键词等半结构化数据，兼顾查询与扩展 |
 | 缓存 / 队列 | 进程内缓存（cachetools）+ MySQL | 结果缓存、请求去重（唯一索引）、限流（内存滑动窗口） |
 | LLM | 本地 Ollama 小模型（如 qwen2.5:7b） | 语义分析、摘要、文案生成，本地推理无需 API key，支持 JSON 结构化输出 |
@@ -142,7 +141,6 @@ NoLieCritic/
 │   │   └── merchant_info.py     # 商家基础信息提取
 │   ├── models/              # SQLAlchemy 数据模型
 │   ├── schemas/             # Pydantic 契约
-│   ├── tasks/               # 异步任务（worker 轮询 MySQL 任务表）
 │   ├── core/                # 配置、日志、依赖注入
 │   └── tools/
 │       └── dianping_review_scraper.py   # mitmproxy 代理插件（现有代码，解析后调用 store 入库）
@@ -224,7 +222,7 @@ NoLieCritic/
 ### 3.8 任务编排模块
 
 - 定义任务状态机：`PENDING → ANALYZING → GENERATING → SUCCESS / FAILED`（数据已由接入层入库，任务仅做分析+生成）。
-- 负责各阶段调用、失败重试、进度回写，前端通过轮询或 SSE 获取进度。
+- 负责各阶段调用（规则分析 → LLM 分析 → 笔记生成），同步执行返回结果。
 
 ---
 
@@ -276,13 +274,11 @@ notes（笔记）
   │   publish_suggestion(JSON), created_at
 
 analysis_tasks（分析任务）
-  ├─ id (PK), merchant_ref, report_id(可空，LLM任务目标报告),
-  │   note_type(可空，非空=笔记生成任务),
-  │   status, progress, error, heartbeat(心跳),
-  │   created_at, finished_at
+  ├─ id (PK), merchant_ref, report_id(可空), note_type(可空),
+  │   status, progress, error, heartbeat, created_at, finished_at
 ```
 
-> `analysis_tasks` 字段区分三种任务：`report_id` 空 = 规则分析；`report_id` 非空 + `note_type` 空 = LLM 语义分析；`report_id` 非空 + `note_type` 非空 = 笔记生成。`heartbeat` 由 worker 处理时定期更新，前端据此判断任务是否活跃（区分「模型慢」与「worker 中断」）。
+> `analysis_tasks` 为同步改造前遗留的任务表，同步执行后不再使用，保留兼容。
 
 > `reviews.features` 存放评论行为特征（时间、相似度、账号模式等），供评分与可信度模块复用，避免重复计算。
 
@@ -313,11 +309,10 @@ analysis_tasks（分析任务）
 | GET | `/api/v1/merchants` | 查询已入库商家列表 | — | `Merchant[]` |
 | GET | `/api/v1/users` | 查询用户列表（含用户画像/刷评账号） | `page, page_size` | `{ items, total, page, page_size }` |
 | GET | `/api/v1/merchants/{id}/reviews` | 查询商家评论（含用户信息） | `page, page_size` | `{ items, total, page, page_size }` |
-| POST | `/api/v1/tasks` | 对已入库商家创建分析任务（规则部分） | `{ merchant_id }` | `{ task_id }` |
-| GET | `/api/v1/tasks/{task_id}` | 查询任务状态/进度 | — | `{ status, progress, result }` |
+| POST | `/api/v1/tasks` | 同步规则分析 | `{ merchant_id }` | `{ report_id, status }` |
 | GET | `/api/v1/merchants/{id}/report` | 获取分析报告（含评分） | — | `AnalysisReport + score` |
-| POST | `/api/v1/reports/{report_id}/analyze` | 前端触发 LLM 语义分析 + 共识提炼 | — | `{ report_id, status }` |
-| POST | `/api/v1/notes` | 生成笔记（异步任务） | `{ report_id, note_type, style, length }` | `{ task_id }` |
+| POST | `/api/v1/reports/{report_id}/analyze` | 同步 LLM 语义分析 + 共识提炼 | — | `{ report_id, status }` |
+| POST | `/api/v1/notes` | 同步生成笔记 | `{ report_id, note_type, style, length }` | `{ note_id, status }` |
 | GET | `/api/v1/reports/{id}/notes` | 获取报告最新笔记 | — | `Note` |
 
 统一响应结构：`{ code, message, data }`；错误码区分「参数错误 / 分析失败 / 生成失败 / 限流」。
@@ -370,13 +365,13 @@ SUCCESS：返回 report_id，前端拉取报告
 前端选择笔记类型（种草/避雷/中立/对比）
       │
       ▼
-POST /api/v1/notes → 创建笔记生成任务 → 立即返回 task_id（异步）
+POST /api/v1/notes（同步执行，约 1-2 分钟）
       │
       ▼
-worker 后台执行：LLM 生成文案（标题/正文/标签）+ 规则组装 4 页分页
+LLM 生成文案（标题/正文/标签）+ 规则组装 4 页分页
       │
       ▼
-落库 notes → 前端轮询 GET /tasks/{id} → 完成后 GET /reports/{id}/notes 展示
+落库 notes → 返回 note_id → 前端 GET /reports/{id}/notes 展示
       │
       ▼
 前端预览 → 一键复制发布
@@ -404,7 +399,7 @@ labeled_reviews（已标注疑似/真实）
 
 ### 7.1 性能
 
-- LLM 分析走异步队列，避免阻塞请求；典型商家分析目标 ≤ 1 分钟内出报告（不含数据接入时间）。
+- 分析同步执行（同步端点在线程池，不阻塞事件循环）；典型商家规则分析秒级，LLM 分析约 1-2 分钟。
 - 评论相似度计算可批量化；大样本量（>1000 条）采用抽样 + 全量提及率统计结合。
 - 分析结果与笔记已落库，重复请求直接读库命中；热点结果叠加进程内缓存。
 
@@ -435,7 +430,7 @@ labeled_reviews（已标注疑似/真实）
 | 评分模型误判 | 中 | 人工校验 + 用户反馈机制 + 权重可配置迭代 |
 | LLM 生成数据与报告不一致 | 高 | 生成层强约束「只引用报告数据」+ 生成后一致性校验 |
 | 平台合规风险 | 高 | 合规通道优先、数据脱敏、上线前法律审查 |
-| 分析耗时过长 | 中 | 异步任务 + 缓存 + 大样本抽样策略 |
+| LLM 分析/生成耗时过长 | 中 | 换小模型/GPU 提速 + 前端 loading 提示 + 大样本抽样策略 |
 
 ---
 

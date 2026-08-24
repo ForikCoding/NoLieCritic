@@ -12,7 +12,10 @@ import json
 from dataclasses import dataclass
 
 from app.core.llm import call_llm
+from app.core.logging import get_logger
 from app.models.models import AnalysisReport, AuthenticityScore, Merchant, Note
+
+logger = get_logger("note")
 
 # 笔记类型 → 结论语气提示
 _NOTE_TYPE_HINT = {
@@ -37,6 +40,11 @@ _SYSTEM_PROMPT = """你是一名小红书爆款笔记写手。根据下面的真
    必须与分析报告完全一致，禁止改写、夸大或编造。
 2. 禁止编造报告中不存在的评论原文、菜品、价格、地址。
 3. 每个数据点附带统计口径（如「847 条评论中提及率 78%」）。
+
+【输出格式硬约束】
+1. 严格输出纯 JSON 文本，不要使用 markdown 代码块（不要 ```json 或 ```）。
+2. 不要添加任何前缀说明、后缀解释、注释。
+3. 直接从 {{ 开始，以 }} 结束，输出合法可解析的 JSON。
 
 【笔记语气】{note_hint}
 【风格】{style}　【篇幅】{length}
@@ -121,6 +129,7 @@ def _build_pages(
                     "breakdown": breakdown,              # 🔍 评分拆解
                 },
                 "dimensions": dims,                      # 分维度口碑（口味/环境/服务/性价比）
+                "positive_consensus": report.positive_consensus or [],  # 👍 真实好评共识
                 "negative_consensus": report.negative_consensus or [],  # 👎 负面共识
                 "controversy": report.controversy or [],               # ⚠️ 争议点
             },
@@ -193,7 +202,17 @@ def generate_note(
     try:
         result = call_llm(system, user, json_mode=True)
         assert isinstance(result, dict)
-    except Exception:
+        logger.info(
+            f"笔记文案 LLM 返回: keys={list(result.keys())} "
+            f"title_len={len(result.get('title') or '')} body_len={len(result.get('body') or '')} "
+            f"hashtags_count={len(result.get('hashtags') or [])}"
+        )
+    except Exception as exc:
+        # LLM 失败时回退为空字典，由规则层兜底标题/封面，body/hashtags 留空
+        logger.error(
+            f"笔记文案 LLM 调用失败: type={type(exc).__name__} msg={exc} "
+            f"note_type={opts.note_type} report_id={report.id}"
+        )
         result = {}
 
     title = (result.get("title") or f"{merchant.name} 探店" if merchant else "探店")
